@@ -1,0 +1,106 @@
+BSimEmbedding
+Copyright 2026 The MITRE Corporation
+
+Approved for Public Release; Distribution Unlimited. Public Release Case Number 26-2769.
+For questions about MITRE open source software, contact opensource@mitre.org.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product bundles the following third-party components in lib/. Each remains
+under its own license; the full license texts are available from the linked
+upstream projects.
+
+-------------------------------------------------------------------------------
+Apache Lucene (lucene-core)
+  Version:  10.3.1
+  License:  Apache License, Version 2.0
+  Project:  https://lucene.apache.org/
+  Source:   https://github.com/apache/lucene
+
+  Apache Lucene
+  Copyright 2001-2025 The Apache Software Foundation
+
+  This product includes software developed at
+  The Apache Software Foundation (http://www.apache.org/).
+
+  (The complete Lucene NOTICE is included inside the lucene-core jar at
+  META-INF/NOTICE.txt.)
+
+-------------------------------------------------------------------------------
+tree-sitter-ng (Java tree-sitter binding; package org.treesitter)
+  Version:  0.24.4
+  License:  MIT License
+  Project:  https://github.com/bonede/tree-sitter-ng
+
+  The tree-sitter-ng jars bundle prebuilt native tree-sitter libraries and
+  grammars for several platforms (lib/*.so, *.dylib, *.dll).
+
+-------------------------------------------------------------------------------
+tree-sitter C grammar (bundled in tree-sitter-c)
+  Version:  0.23.2
+  License:  MIT License
+  Project:  https://github.com/tree-sitter/tree-sitter-c
+
+-------------------------------------------------------------------------------
+tree-sitter C++ grammar (bundled in tree-sitter-cpp)
+  Version:  0.23.4
+  License:  MIT License
+  Project:  https://github.com/tree-sitter/tree-sitter-cpp
+
+-------------------------------------------------------------------------------
+tree-sitter runtime
+  License:  MIT License
+  Project:  https://github.com/tree-sitter/tree-sitter
+
+  The tree-sitter runtime and grammars are distributed under the MIT License.
+
+-------------------------------------------------------------------------------
+Model Context Protocol Java SDK (mcp, mcp-core, mcp-json, mcp-json-jackson2)
+  Version:  0.17.2
+  License:  Apache License, Version 2.0
+  Project:  https://modelcontextprotocol.io/
+  Source:   https://github.com/modelcontextprotocol/java-sdk
+
+-------------------------------------------------------------------------------
+Eclipse Jetty (jetty-server, jetty-servlet, jetty-http, jetty-io,
+jetty-security, jetty-util, jetty-jakarta-servlet-api)
+  Version:  11.0.20 (jetty-jakarta-servlet-api 5.0.2)
+  License:  Eclipse Public License 2.0 / Apache License, Version 2.0
+  Project:  https://jetty.org/
+  Source:   https://github.com/jetty/jetty.project
+
+  Jetty is dual-licensed and may be used under the terms of either the
+  Eclipse Public License 2.0 or the Apache License, Version 2.0.
+
+-------------------------------------------------------------------------------
+FasterXML Jackson (jackson-databind, jackson-core, jackson-annotations,
+jackson-dataformat-yaml)
+  Version:  2.19.2
+  License:  Apache License, Version 2.0
+  Project:  https://github.com/FasterXML/jackson
+
+-------------------------------------------------------------------------------
+SLF4J (slf4j-api)
+  Version:  2.0.17
+  License:  MIT License
+  Project:  https://www.slf4j.org/
+  Source:   https://github.com/qos-ch/slf4j
+
+-------------------------------------------------------------------------------
+Transitive dependencies pulled in by the MCP SDK/Jetty/Jackson jars above:
+
+  com.networknt:json-schema-validator  2.0.0   Apache License, Version 2.0
+  com.ethlo.time:itu                   1.14.0  Apache License, Version 2.0
+  io.projectreactor:reactor-core       3.7.0   Apache License, Version 2.0
+  org.reactivestreams:reactive-streams 1.0.4   CC0 1.0 Universal (public domain)
+  org.yaml:snakeyaml                   2.4     Apache License, Version 2.0
+
+-------------------------------------------------------------------------------
+Separately downloaded engine archives:
+
+  llama.cpp b12651    MIT License
+  https://github.com/ggml-org/llama.cpp/releases/tag/b12651
+
+  NVIDIA CUDA runtime redistributables    NVIDIA CUDA Toolkit EULA
+  CUDA 12.8 for Linux x64 and CUDA 12.4 for Windows x64
+  https://docs.nvidia.com/cuda/eula/

@@ -1,0 +1,115 @@
+// Fetches the fingerprint manifest and packs it into the extension zip. Applied by build.gradle
+// after Ghidra's buildExtension task exists; FingerprintManifestFetchTest applies it to a small
+// synthetic project.
+//
+// The manifest (the model's probe texts and reference vectors) is model-derived, so it is never
+// committed. fetchFingerprintManifest downloads it from the location pinned in
+// gradle/fingerprint-manifest.properties, checks it against the pinned SHA-256 and writes
+// build/fingerprint/manifest.json; buildExtension packs that file as
+// <project name>/data/fingerprint/manifest.json and no other file named manifest.json.
+// -PfingerprintManifestFile=<path> uses a local copy instead (offline builds); it must match the
+// same pin. test and runTests do not need it.
+
+def fingerprintPinFile = file('gradle/fingerprint-manifest.properties')
+def fingerprintLocalCopy = providers.gradleProperty('fingerprintManifestFile')
+def fingerprintManifestOut = layout.buildDirectory.file('fingerprint/manifest.json')
+def fingerprintProjectDir = projectDir.toPath()
+
+def fetchFingerprintManifest = tasks.register('fetchFingerprintManifest') {
+	group = 'build'
+	description = 'Downloads the pinned fingerprint manifest and checks its SHA-256.'
+	inputs.file(fingerprintPinFile)
+	inputs.property('fingerprintManifestFile', fingerprintLocalCopy.orElse(''))
+	outputs.file(fingerprintManifestOut)
+	doLast {
+		def sha256 = { java.nio.file.Path path ->
+			def digest = java.security.MessageDigest.getInstance('SHA-256')
+			path.withInputStream { input ->
+				byte[] buffer = new byte[65536]
+				int n
+				while ((n = input.read(buffer)) > 0) {
+					digest.update(buffer, 0, n)
+				}
+			}
+			return digest.digest().encodeHex().toString()
+		}
+		def pin = new Properties()
+		fingerprintPinFile.withInputStream { pin.load(it) }
+		String url = pin.getProperty('url')?.trim()
+		String want = pin.getProperty('sha256')?.trim()
+		if (!url?.startsWith('https://') || !(want ==~ /[0-9a-f]{64}/)) {
+			throw new GradleException("${fingerprintPinFile} must set url= (https) and sha256= " +
+				"(64 lower-case hex digits)")
+		}
+		def out = fingerprintManifestOut.get().asFile.toPath()
+		if (java.nio.file.Files.isRegularFile(out) && sha256(out) == want) {
+			return
+		}
+		java.nio.file.Files.createDirectories(out.parent)
+		def part = java.nio.file.Files.createTempFile(out.parent, 'manifest', '.part')
+		try {
+			String local = fingerprintLocalCopy.getOrNull()
+			if (local) {
+				def source = fingerprintProjectDir.resolve(local)
+				if (!java.nio.file.Files.isRegularFile(source)) {
+					throw new GradleException("fingerprintManifestFile ${source} is not a file")
+				}
+				java.nio.file.Files.copy(source, part,
+					java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+			}
+			else {
+				// The URL is opened verbatim: no decoding and no resolve, so %2F stays encoded.
+				try {
+					def connection = new URL(url).openConnection()
+					connection.connectTimeout = 30000
+					connection.readTimeout = 60000
+					connection.inputStream.withCloseable { input ->
+						java.nio.file.Files.copy(input, part,
+							java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+					}
+				}
+				catch (IOException e) {
+					throw new GradleException("Cannot download the fingerprint manifest from " +
+						"${url}: ${e}. If this is a certificate error (PKIX), give Gradle's JVM a " +
+						"truststore that trusts the host, for example JAVA_TOOL_OPTIONS=" +
+						"\"-Djavax.net.ssl.trustStore=<truststore.jks> " +
+						"-Djavax.net.ssl.trustStorePassword=<password>\". " +
+						"Offline, pass -PfingerprintManifestFile=<path to a copy kept outside " +
+						"the repository>.", e)
+				}
+			}
+			String got = sha256(part)
+			if (got != want) {
+				throw new GradleException(
+					"Fingerprint manifest SHA-256 ${got} does not match the pin ${want}")
+			}
+			java.nio.file.Files.move(part, out, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+				java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+		}
+		finally {
+			java.nio.file.Files.deleteIfExists(part)
+		}
+	}
+}
+
+tasks.named('buildExtension', Zip) { zip ->
+	from(fetchFingerprintManifest) {
+		into "${project.name}/data/fingerprint"
+	}
+	// Only the fetched, pin-checked file may ship. A stray manifest.json elsewhere in the project (an
+	// offline copy, a toolkit output) would be packed too, or, at data/fingerprint/manifest.json,
+	// shadow the fetched one; fail and name it rather than drop it silently.
+	doFirst {
+		def fetched = fingerprintManifestOut.get().asFile.absoluteFile
+		def strays = zip.source.files.findAll {
+			it.name == 'manifest.json' && it.absoluteFile != fetched
+		}.collect { fingerprintProjectDir.relativize(it.toPath().toAbsolutePath()).toString() }
+			.sort()
+		if (strays) {
+			throw new GradleException("Stray manifest.json would be packed into the extension " +
+				"zip: ${strays.join(', ')}. Only the fetched fingerprint manifest may ship; remove " +
+				"these, and keep an offline copy outside the repository " +
+				"(-PfingerprintManifestFile=<path>).")
+		}
+	}
+}

@@ -1,0 +1,218 @@
+// Builds the BSimEmbedding Ghidra extension.
+//
+// An absolute path to the Ghidra installation directory must be supplied either by setting the
+// GHIDRA_INSTALL_DIR environment variable or the Gradle project property:
+//
+//     > export GHIDRA_INSTALL_DIR=<Absolute path to Ghidra>
+//     > ./gradlew
+//
+//         or
+//
+//     > ./gradlew -PGHIDRA_INSTALL_DIR=<Absolute path to Ghidra>
+//
+// Third-party runtime jars (Lucene, tree-sitter) are vendored in lib/ and are placed on the
+// compile/runtime classpath automatically by Ghidra's buildExtension.gradle. The MCP server's
+// dependencies (MCP SDK, Jetty, Jackson, slf4j) are declared below and resolved from
+// mavenCentral(); Ghidra's copyDependencies task vendors them into the built extension's lib/.
+
+plugins {
+	id("java")
+}
+
+//----------------------START "DO NOT MODIFY" SECTION------------------------------
+def ghidraInstallDir
+
+if (System.env.GHIDRA_INSTALL_DIR) {
+	ghidraInstallDir = System.env.GHIDRA_INSTALL_DIR
+}
+else if (project.hasProperty("GHIDRA_INSTALL_DIR")) {
+	ghidraInstallDir = project.getProperty("GHIDRA_INSTALL_DIR")
+}
+else {
+	throw new GradleException("GHIDRA_INSTALL_DIR is not defined. Set the GHIDRA_INSTALL_DIR " +
+		"environment variable or pass -PGHIDRA_INSTALL_DIR=<path to Ghidra>.")
+}
+
+task distributeExtension {
+	group = "Ghidra"
+
+	apply from: new File(ghidraInstallDir).getCanonicalPath() + "/support/buildExtension.gradle"
+	dependsOn ':buildExtension'
+}
+//----------------------END "DO NOT MODIFY" SECTION-------------------------------
+
+// The target Ghidra's application.properties: its Java level and version drive the compiler
+// release and the zip name below.
+def ghidraAppProps = new Properties()
+new File(ghidraInstallDir, 'Ghidra/application.properties').withInputStream { ghidraAppProps.load(it) }
+
+// Ghidra's buildExtension.gradle sets only -source/-target from application.java.compiler, so a
+// newer JDK would still compile against its own class library and let Java 22+ APIs into a zip
+// that must run on Ghidra 12.0/12.1's JDK 21. --release also pins the API to that Java level.
+def ghidraJavaRelease = ghidraAppProps.getProperty('application.java.compiler')?.trim()
+if (!ghidraJavaRelease?.isInteger()) {
+	throw new GradleException("Cannot read application.java.compiler from ${ghidraInstallDir}/Ghidra/application.properties")
+}
+tasks.withType(JavaCompile).configureEach {
+	options.release = ghidraJavaRelease as Integer
+}
+
+repositories {
+	// Third-party dependencies are vendored in lib/, so no remote repositories are required.
+	// Declare mavenCentral() here if you switch to resolved dependencies.
+	mavenCentral()
+}
+
+// MCP server dependencies. Versions are pinned to match those bundled by the BUSTA extension:
+// Ghidra loads all extensions' lib/*.jar onto a single shared classloader by default, so any
+// version skew between co-resident extensions on a shared dependency causes classpath clashes.
+// Resolved jars (including transitive dependencies) are vendored into lib/ by Ghidra's
+// buildExtension.gradle `copyDependencies` task.
+dependencies {
+	implementation "io.modelcontextprotocol.sdk:mcp:0.17.2"
+	implementation "org.eclipse.jetty:jetty-server:11.0.20"
+	implementation "org.eclipse.jetty:jetty-servlet:11.0.20"
+	implementation "com.fasterxml.jackson.core:jackson-databind:2.19.2"
+	implementation "org.slf4j:slf4j-api:2.0.17"
+
+	// JUnit 5 is test-only: it never ships in the built extension, so it is not subject to the
+	// version-pinning rule above (which exists only to avoid clashes on Ghidra's shared runtime
+	// classloader). Pinned to the latest stable 5.x release.
+	testImplementation "org.junit.jupiter:junit-jupiter:5.14.4"
+	// Gradle's bundled junit-platform-launcher can be older than what junit-jupiter 5.14.4's
+	// platform-engine requires; without an explicit matching version, test discovery fails with
+	// "OutputDirectoryCreator not available ... unaligned versions". Pin the launcher to the
+	// platform version junit-jupiter 5.14.4 actually resolves (junit-platform-commons 1.14.4).
+	testRuntimeOnly "org.junit.platform:junit-platform-launcher:1.14.4"
+	// Gradle TestKit (from the running Gradle distribution, no download) runs the fingerprint
+	// manifest fetch script in a small synthetic project (FingerprintManifestFetchTest).
+	testImplementation gradleTestKit()
+}
+
+def isolateEngineState = { task ->
+	def work = task.temporaryDir.canonicalFile
+	def settings = new File(work, 'engine-settings.properties')
+	def cache = new File(work, 'engine-cache')
+	task.systemProperty 'ebsim.engine.settingsFile', settings.path
+	task.systemProperty 'ebsim.engine.cacheDir', cache.path
+	task.systemProperty 'java.util.prefs.PreferencesFactory',
+		'ghidra.features.bsim.embedding.engine.NoDiskPreferencesFactory'
+	task.dependsOn tasks.register("clean${task.name.capitalize()}EngineState", Delete) {
+		delete settings, cache
+	}
+}
+
+// Runs the JUnit 5 test classes under the MCP package (and any other JUnit 5 tests added
+// going forward) via the standard Gradle `test` task, alongside the bespoke runTests suite.
+test {
+	isolateEngineState(delegate)
+	useJUnitPlatform()
+	testLogging {
+		exceptionFormat = 'full'
+	}
+	// The Swing layout tests need a real (non-headless) toolkit; CI provides one with xvfb-run.
+	systemProperty 'java.awt.headless', 'false'
+	// FingerprintManifestFetchTest applies this script to its synthetic project.
+	def fetchScript = file('gradle/fingerprint-manifest.gradle')
+	inputs.files(fetchScript)
+	systemProperty 'ebsim.fingerprintFetchScript', fetchScript.absolutePath
+	// Outside build/, so a TestKit daemon that is still running never blocks clean (Windows locks
+	// open files). TestKit's own default under Gradle would be build/tmp/test/work; this is its
+	// default outside Gradle, a per-user folder in the temporary directory.
+	systemProperty 'ebsim.testKitDir', new File(System.getProperty('java.io.tmpdir'),
+		"ebsim-gradle-test-kit-${System.getProperty('user.name')}").absolutePath
+	// TestKit loads Gradle's native-platform library, which JDK 22 and later warn about unless
+	// native access is enabled.
+	if (JavaVersion.current().isCompatibleWith(JavaVersion.VERSION_22)) {
+		jvmArgs '--enable-native-access=ALL-UNNAMED'
+	}
+}
+
+// The single test is a self-contained assertion runner with a main() entry point rather than a
+// JUnit suite. It is executed as a Java process by the `runTests` task below. Converting it to
+// JUnit 5 (so `gradle test` + coverage reports work natively) is a tracked follow-up.
+task runTests(type: JavaExec) {
+	isolateEngineState(delegate)
+	group = "verification"
+	description = "Runs the BSimEmbedding self-test suite."
+	dependsOn 'testClasses'
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'ghidra.features.bsim.embedding.EmbeddingBsimDatabaseTest'
+	// The test exercises Swing/AWT code paths; allow headless operation under xvfb in CI.
+	systemProperty 'java.awt.headless', 'false'
+}
+
+check.dependsOn runTests
+
+// Keep CI scaffolding and the build wrapper out of the packaged extension.
+buildExtension.exclude 'ci/**'
+// General project copy sees scripts/ as a source directory. The explicit serve copy specs
+// below see each wrapper and jar as an individual source file.
+buildExtension.exclude {
+	it.relativePath.pathString == 'scripts' || it.relativePath.pathString.startsWith('scripts/')
+}
+buildExtension.exclude 'examples/**'
+buildExtension.exclude 'gradle/**'
+buildExtension.exclude '.gitlab-ci.yml'
+// CI unzips Ghidra into the project dir (GHIDRA_INSTALL_DIR=$CI_PROJECT_DIR/ghidra_<ver>_PUBLIC),
+// so exclude it — otherwise the whole ~500MB Ghidra install gets packaged into the extension zip.
+buildExtension.exclude 'ghidra_*_PUBLIC/**'
+// Dot folders at any depth are local tool state (.github, .claude, .superpowers, .worktrees,
+// .codegraph, .gradle, .idea, .venv, caches, ...), never plugin content.
+buildExtension.exclude '**/.*/**'
+// Local design and planning notes that must never ship in the extension.
+buildExtension.exclude 'docs/superpowers/**'
+buildExtension.exclude 'roadmap.json', 'roadmap.html'
+// Python build and check tooling (model artifacts); never part of the extension.
+buildExtension.exclude 'tools/**'
+// Agent-facing contributor notes are not for extension users (they also name internal
+// infrastructure).
+buildExtension.exclude 'AGENTS.md'
+buildExtension.exclude 'CLAUDE.md'
+// The same notes also sit next to the code (src/main/java/**/AGENTS.md); keep them out of the
+// source zip (lib/BSimEmbedding-src.zip) that buildExtension packages.
+zipSource.exclude '**/AGENTS.md'
+zipSource.exclude '**/CLAUDE.md'
+
+// Self-describing artifact name: BSimEmbedding's release version plus the Ghidra
+// version it targets, e.g. BSimEmbedding-0.1.0_ghidra-12.1.4.zip. Ghidra's default
+// name embeds the build date and omits the plugin version; this makes released
+// zips identifiable by both versions at a glance.
+def pluginVersion = {
+	def props = new Properties()
+	file('extension.properties').withInputStream { props.load(it) }
+	return props.getProperty('pluginVersion', 'dev')
+}()
+def ghidraVersion = ghidraAppProps.getProperty('application.version', 'unknown')
+buildExtension.archiveFileName = "BSimEmbedding-${pluginVersion}_ghidra-${ghidraVersion}.zip"
+
+// The jar's manifest carries the release version, which EbsimVersion reads at run time.
+jar {
+	manifest {
+		attributes('Implementation-Version': pluginVersion)
+	}
+}
+
+// The fingerprint manifest is downloaded at build time (pinned location and SHA-256) and packed
+// into the zip as BSimEmbedding/data/fingerprint/manifest.json; see the script for details.
+apply from: 'gradle/fingerprint-manifest.gradle'
+apply from: 'gradle/serve-runtime.gradle'
+
+// Verify the packed manifest when the build and tests are requested together. Standalone unit
+// tests stay offline and never read a zip left over from an earlier build.
+def extensionZip = tasks.named('buildExtension', Zip)
+def extensionTests = tasks.named('test', Test)
+extensionTests.configure { mustRunAfter extensionZip }
+gradle.taskGraph.whenReady { graph ->
+	if (!graph.hasTask(extensionTests.get())) {
+		return
+	}
+	if (graph.hasTask(extensionZip.get())) {
+		def archive = extensionZip.get().archiveFile.get().asFile
+		extensionTests.get().inputs.file(archive)
+		extensionTests.get().systemProperty 'ebsim.extensionZip', archive.absolutePath
+	}
+	else {
+		extensionTests.get().useJUnitPlatform { excludeTags 'packaged-manifest' }
+	}
+}

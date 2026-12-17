@@ -1,0 +1,233 @@
+#!/bin/sh
+set +x
+umask 077
+
+unset EBSIM_API_KEY LLAMA_API_KEY LLAMA_API_KEY_FILE
+unset _JAVA_OPTIONS JDK_JAVA_OPTIONS JAVA_TOOL_OPTIONS
+
+fail() {
+    printf 'run-remote-gpu: %s\n' "$*" >&2
+    exit 1
+}
+
+host=127.0.0.1
+port=${EBSIM_PORT:-8080}
+uid=$(id -u) || fail 'could not determine the service UID'
+if [ "$#" -ne 0 ]; then
+    [ "$#" -eq 1 ] && [ "$1" = --container ] || fail 'usage: run-remote-gpu [--container]'
+    [ "$uid" -ne 0 ] || fail 'container mode requires a non-root service UID'
+    [ "$port" = 8080 ] || fail 'container mode requires port 8080'
+    host=0.0.0.0
+fi
+
+newline='
+'
+
+physical_directory() (
+    case "$2" in
+        '') fail "$1 must name an existing directory" ;;
+        /*) directory=$2 ;;
+        *) directory=./$2 ;;
+    esac
+    CDPATH='' cd -P "$directory" 2>/dev/null || fail "$1 must name an existing directory"
+    # Preserve trailing newlines in directory names through command substitution.
+    pwd -P && printf '.'
+)
+
+case "${EBSIM_HOME:-}" in
+    *"$newline"*) fail 'the module path must not contain a newline' ;;
+esac
+module=$(physical_directory EBSIM_HOME "${EBSIM_HOME:-}") || exit 1
+module=${module%"$newline."}
+case "$module" in
+    *"$newline"*) fail 'the module path must not contain a newline' ;;
+esac
+artifacts=$(physical_directory EBSIM_ARTIFACT_DIR "${EBSIM_ARTIFACT_DIR:-}") || exit 1
+artifacts=${artifacts%"$newline."}
+cache=$(physical_directory EBSIM_CACHE_DIR "${EBSIM_CACHE_DIR:-}") || exit 1
+cache=${cache%"$newline."}
+
+case "$cache" in
+    *:*|*';'*) fail 'the cache path must not contain colons or semicolons' ;;
+    *\"*|*"$newline"*) fail 'the cache path must not contain double quotes or control characters' ;;
+esac
+if printf '%s\n' "$cache" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    fail 'the cache path must not contain double quotes or control characters'
+fi
+file_stat() {
+    # GNU stat on Linux and BSD stat on fixture hosts.
+    stat -c "$1" -- "$3" 2>/dev/null || stat -f "$2" -- "$3" 2>/dev/null
+}
+
+owner=$(file_stat '%u' '%u' "$cache") || fail 'could not inspect cache ownership'
+[ "$owner" = "$uid" ] && [ -w "$cache" ] && [ -x "$cache" ] ||
+    fail 'the cache must be writable and owned by the service UID'
+
+for file in scripts/serve-embedding-model scripts/ebsim-serve.jar data/fingerprint/manifest.json; do
+    [ -f "$module/$file" ] && [ -r "$module/$file" ] || fail "missing or unreadable module file $file"
+done
+
+gpu=${EBSIM_GPU_UUID:-}
+case "$gpu" in
+    *"$newline"*) fail 'EBSIM_GPU_UUID must name one full GPU UUID' ;;
+esac
+if ! printf '%s\n' "$gpu" | LC_ALL=C grep -Eq '^GPU-[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'; then
+    fail 'EBSIM_GPU_UUID must name one full GPU UUID'
+fi
+
+key_file=${EBSIM_KEY_FILE:-}
+[ -n "$key_file" ] || fail 'EBSIM_KEY_FILE is required'
+case "$key_file" in
+    /*) ;;
+    *) key_file=./$key_file ;;
+esac
+key_parent=${key_file%/*}
+key_parent=$(physical_directory EBSIM_KEY_FILE "${key_parent:-/}") || exit 1
+key_parent=${key_parent%"$newline."}
+key_file=${key_parent%/}/${key_file##*/}
+os=$(uname -s) || fail 'could not determine the operating system'
+
+# A shell redirection cannot open with O_NOFOLLOW. Check and read the same descriptor.
+EBSIM_API_KEY=$(
+    PERL5OPT='' PERL5LIB='' PERLLIB='' perl - "$os" "$module" "$artifacts" "$cache" "$key_file" <<'PERL'
+use strict;
+use warnings;
+use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK S_ISDIR S_ISLNK S_ISREG);
+
+my ($os, @paths) = @ARGV;
+sub check_cache_entry {
+    my ($path, $directory, $recursive) = @_;
+    my @entry = lstat($path);
+    @entry && $entry[4] == $> &&
+        (S_ISLNK($entry[2]) ? !$directory :
+            !($entry[2] & 0022) && (S_ISDIR($entry[2]) || (!$directory && S_ISREG($entry[2]))))
+        or die "run-remote-gpu: cache paths must be owned by the service UID and cannot be group or other writable\n";
+    return unless $recursive && S_ISDIR($entry[2]);
+    opendir(my $dir, $path) or die "run-remote-gpu: could not inspect the installed engine cache\n";
+    while (defined(my $name = readdir($dir))) {
+        next if $name eq '.' || $name eq '..';
+        check_cache_entry("$path/$name", 0, 1);
+    }
+    closedir($dir) or die "run-remote-gpu: could not close the installed engine cache directory\n";
+}
+
+sub check_cache_ancestors {
+    my ($cache) = @_;
+    my $parent = '';
+    for my $part (grep { length } split m{/}, $cache) {
+        my @entry = lstat($parent || '/');
+        @entry && S_ISDIR($entry[2])
+            or die "run-remote-gpu: could not inspect a cache ancestor\n";
+        ($entry[4] == 0 || $entry[4] == $>)
+            or die "run-remote-gpu: a cache ancestor must be owned by root or the service UID\n";
+        my $child = "$parent/$part";
+        if ($entry[2] & 0022) {
+            my @child = lstat($child);
+            # A sticky directory's owner and each entry's owner can still rename that entry.
+            ($entry[2] & 01000) && @child && ($child[4] == 0 || $child[4] == $>)
+                or die "run-remote-gpu: a writable cache ancestor must be sticky, with a child entry owned by root or the service UID\n";
+        }
+        $parent = $child;
+    }
+}
+
+my $cache = $paths[2];
+check_cache_ancestors($cache);
+check_cache_entry($cache, 1, 0);
+my $engine_cache = "$cache/cache";
+check_cache_entry($engine_cache, 1, 0) if -e $engine_cache || -l $engine_cache;
+my $installations = "$engine_cache/engine";
+check_cache_entry($installations, 1, 1) if -e $installations || -l $installations;
+
+my $key_file = $paths[-1];
+sysopen(my $key, $key_file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    or die "run-remote-gpu: could not open EBSIM_KEY_FILE without following a final symlink\n";
+my @key_stat = stat($key);
+@key_stat && S_ISREG($key_stat[2])
+    or die "run-remote-gpu: EBSIM_KEY_FILE must be a readable regular file\n";
+my $mode = $key_stat[2] & 07777;
+$mode == 0400 || $mode == 0600
+    or die "run-remote-gpu: the key file must have mode 0400 or 0600\n";
+
+sub contains {
+    my ($parent, $path) = @_;
+    return $parent eq $path || index($path, $parent eq '/' ? '/' : "$parent/") == 0;
+}
+
+# Bind mounts expose a filesystem subtree at a second path. Mountinfo records
+# both its filesystem identity and its root within that filesystem.
+my @mounts;
+if ($os eq 'Linux') {
+    open(my $mountinfo, '-|', 'cat', '/proc/self/mountinfo')
+        or die "run-remote-gpu: could not read Linux mount information\n";
+    while (<$mountinfo>) {
+        my ($device, $root, $target) = /^\d+ \d+ (\d+:\d+) (\S+) (\S+) /;
+        defined $target or die "run-remote-gpu: could not parse Linux mount information\n";
+        s/\\([0-7]{3})/chr(oct($1))/eg for ($root, $target);
+        push @mounts, [$device, $root, $target];
+    }
+    close($mountinfo) && @mounts or die "run-remote-gpu: could not read Linux mount information\n";
+    @mounts = sort { length($b->[2]) <=> length($a->[2]) } @mounts;
+}
+
+sub locations {
+    my ($path) = @_;
+    my @locations = (['visible', $path]);
+    return \@locations unless @mounts;
+
+    my $mount_length;
+    for my $mount (@mounts) {
+        my ($device, $root, $target) = @$mount;
+        if (contains($target, $path)) {
+            $mount_length //= length($target);
+            next if length($target) < $mount_length;
+            my $suffix = substr($path, length($target));
+            $suffix =~ s{^/}{};
+            my $backing = $suffix eq '' ? $root : ($root eq '/' ? '' : $root) . "/$suffix";
+            push @locations, [$device, $backing];
+        } elsif (contains($path, $target)) {
+            # Also check a filesystem mounted below an input directory.
+            push @locations, [$device, $root];
+        }
+    }
+    defined $mount_length or die "run-remote-gpu: could not locate a path in Linux mount information\n";
+    return \@locations;
+}
+
+my @groups = map { locations($_) } @paths;
+for my $i (0 .. $#groups - 1) {
+    for my $j ($i + 1 .. $#groups) {
+        for my $left (@{$groups[$i]}) {
+            for my $right (@{$groups[$j]}) {
+                next unless $left->[0] eq $right->[0];
+                if (contains($left->[1], $right->[1]) || contains($right->[1], $left->[1])) {
+                    die "run-remote-gpu: the module, staged artifacts, cache and key must be separate\n";
+                }
+            }
+        }
+    }
+}
+
+my $contents = '';
+while (1) {
+    my $count = sysread($key, my $chunk, 4096);
+    defined $count or die "run-remote-gpu: could not read EBSIM_KEY_FILE\n";
+    last if $count == 0;
+    $contents .= $chunk;
+}
+$contents =~ m{\A([A-Za-z0-9._~+/-]+=*)\n?\z} && length($1) >= 16
+    or die "run-remote-gpu: the key must be one bearer token of at least 16 characters\n";
+print $1;
+PERL
+) || exit 1
+
+EBSIM_HOME=$module
+CUDA_VISIBLE_DEVICES=$gpu
+export EBSIM_HOME CUDA_VISIBLE_DEVICES EBSIM_API_KEY
+# HotSpot parses the literal quotes when it reads JAVA_TOOL_OPTIONS.
+# shellcheck disable=SC2089,SC2090
+export JAVA_TOOL_OPTIONS="\"-Debsim.engine.settingsFile=$cache/settings.properties\" \"-Debsim.engine.cacheDir=$cache/cache\""
+
+exec sh "$module/scripts/serve-embedding-model" --host "$host" --port "$port" \
+    --folder "$artifacts" --quant Q8_0 --context "${EBSIM_CONTEXT:-32768}" \
+    --require-cuda --api-key env:EBSIM_API_KEY

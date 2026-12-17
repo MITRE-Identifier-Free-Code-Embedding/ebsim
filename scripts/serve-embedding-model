@@ -1,0 +1,89 @@
+#!/bin/sh
+
+newline='
+'
+check_module_path() {
+    case "$1" in
+        *"$newline"*)
+            printf '%s\n' 'The module path must not contain a newline.' >&2
+            exit 1
+            ;;
+    esac
+}
+
+module=
+if [ -n "${EBSIM_HOME:-}" ]; then
+    check_module_path "$EBSIM_HOME"
+    module=$(CDPATH='' cd -P -- "$EBSIM_HOME" && pwd -P && printf '.')
+else
+    wrapper=$0
+    case "$wrapper" in
+        /*) ;;
+        *) wrapper="$PWD/$wrapper" ;;
+    esac
+    check_module_path "$wrapper"
+    links=0
+    while [ -L "$wrapper" ] && [ "$links" -lt 40 ]; do
+        target=$(readlink "$wrapper" && printf '.') || break
+        target=${target%"$newline."}
+        check_module_path "$target"
+        case "$target" in
+            /*) wrapper=$target ;;
+            *) wrapper="${wrapper%/*}/$target" ;;
+        esac
+        links=$((links + 1))
+    done
+    if [ ! -L "$wrapper" ]; then
+        module=$(CDPATH='' cd -P -- "${wrapper%/*}/.." && pwd -P && printf '.')
+    fi
+fi
+module=${module%"$newline."}
+check_module_path "$module"
+if [ -z "$module" ] || [ ! -f "$module/scripts/ebsim-serve.jar" ]; then
+    printf '%s\n' 'Unpack the matching BSimEmbedding extension zip and set EBSIM_HOME to its module folder.' >&2
+    exit 1
+fi
+
+usable_java() (
+    unset EBSIM_API_KEY
+    [ -n "$1" ] && [ -x "$1" ] || return 1
+    properties=$("$1" -XshowSettings:properties -version 2>&1) || return 1
+    printf '%s\n' "$properties" | awk -F= '
+        $1 ~ /^[[:space:]]*java\.specification\.version[[:space:]]*$/ &&
+        $2 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ && $2 + 0 >= 21 { found = 1 }
+        END { exit !found }
+    '
+)
+
+java_path=
+if [ -n "${JAVA_HOME:-}" ]; then
+    java_path="$JAVA_HOME/bin/java"
+fi
+if ! usable_java "$java_path"; then
+    java_path=$(command -v java)
+    if ! usable_java "$java_path"; then
+        java_path=
+        if [ -n "${GHIDRA_INSTALL_DIR:-}" ] && [ -r "$GHIDRA_INSTALL_DIR/support/launch.properties" ]; then
+            override=$(
+                unset EBSIM_API_KEY
+                awk '
+                    /^[[:space:]]*JAVA_HOME_OVERRIDE[[:space:]]*=/ {
+                        sub(/^[^=]*=[[:space:]]*/, "")
+                        sub(/[[:space:]]*$/, "")
+                        value = $0
+                    }
+                    END { print value }
+                ' "$GHIDRA_INSTALL_DIR/support/launch.properties"
+            )
+            if [ -n "$override" ]; then
+                java_path="$override/bin/java"
+            fi
+        fi
+        if ! usable_java "$java_path"; then
+            printf '%s\n' 'Java 21 or later is required. Set JAVA_HOME to a compatible Java installation.' >&2
+            exit 1
+        fi
+    fi
+fi
+
+exec "$java_path" "-Debsim.serve.home=$module" -jar "$module/scripts/ebsim-serve.jar" serve "$@"

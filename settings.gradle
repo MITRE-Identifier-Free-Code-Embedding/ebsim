@@ -1,0 +1,4 @@
+// The extension module is named BSimEmbedding (see Module.manifest / extension.properties),
+// independent of the checkout directory name. This controls the built jar/zip name and the
+// extension folder name inside the distributable zip.
+rootProject.name = 'BSimEmbedding'

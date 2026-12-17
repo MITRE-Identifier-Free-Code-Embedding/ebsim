@@ -1,0 +1,58 @@
+#!/bin/sh
+set +x
+set -eu
+
+fail() {
+    printf 'compose-up: %s\n' "$*" >&2
+    exit 1
+}
+
+case "$#:${1-}" in
+    '0:'|'1:--build'|'1:--no-build') ;;
+    *) fail 'usage: compose-up [--build|--no-build]' ;;
+esac
+
+gpu=${EBSIM_GPU_UUID:-}
+newline='
+'
+case "$gpu" in
+    *"$newline"*) fail 'EBSIM_GPU_UUID must name one full GPU UUID' ;;
+esac
+if ! printf '%s\n' "$gpu" | LC_ALL=C grep -Eq '^GPU-[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'; then
+    fail 'EBSIM_GPU_UUID must name one full GPU UUID'
+fi
+
+key_file=${EBSIM_KEY_FILE:-}
+case "$key_file" in
+    *"$newline"*) fail 'EBSIM_KEY_FILE must not contain a newline' ;;
+    /*) ;;
+    *) key_file=./$key_file ;;
+esac
+key_parent=${key_file%/*}
+key_dir=$(CDPATH='' cd -P "${key_parent:-/}" 2>/dev/null && pwd -P && printf '.') ||
+    fail 'EBSIM_KEY_FILE must name a readable regular file without a final symlink'
+key_dir=${key_dir%"$newline."}
+case "$key_dir" in
+    *"$newline"*) fail 'EBSIM_KEY_FILE must not contain a newline' ;;
+esac
+key_file="${key_dir%/}/${key_file##*/}"
+[ ! -L "$key_file" ] && [ -f "$key_file" ] && [ -r "$key_file" ] ||
+    fail 'EBSIM_KEY_FILE must name a readable regular file without a final symlink'
+export EBSIM_KEY_FILE="$key_file"
+
+case "$0" in
+    /*) script=$0 ;;
+    *) script=./$0 ;;
+esac
+kit_dir=${script%/*}
+case "$kit_dir" in
+    *"$newline"*) fail 'the kit directory must not contain a newline' ;;
+esac
+kit=$(CDPATH='' cd -P "${kit_dir:-/}" && pwd -P && printf '.') ||
+    fail 'could not resolve the kit directory'
+kit=${kit%"$newline."}
+case "$kit" in
+    *"$newline"*) fail 'the kit directory must not contain a newline' ;;
+esac
+export DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1
+exec docker compose --env-file /dev/null --project-directory "$kit" -f "$kit/compose.yaml" up -d "$@" ebsim

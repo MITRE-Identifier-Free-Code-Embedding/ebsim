@@ -1,0 +1,45 @@
+# Build output
+/build/
+/dist/
+
+# Self-built extension jar (third-party jars in lib/ are kept; see below)
+/lib/BSimEmbedding.jar
+
+# Gradle
+.gradle/
+gradle-app.setting
+
+# IDE / editor
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.vscode/
+bin/
+
+# OS
+.DS_Store
+
+# Compiled output
+*.class
+
+# Superpowers design docs, implementation plans, and SDD scratch (never committed)
+docs/superpowers/
+.superpowers/
+
+# Python tooling (tools/) virtualenvs and caches
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.uv-cache/
+
+# Model-derived artifacts never enter git (GGUF files, build outputs and reports)
+*.gguf
+*.safetensors
+tools/model-artifacts/out/
+# The fingerprint manifest is fetched into build/fingerprint/ (ignored above) and never committed.
+# Ignore stray copies where one is likely to land; buildExtension also fails on any stray copy.
+/manifest.json
+/data/fingerprint/manifest.json

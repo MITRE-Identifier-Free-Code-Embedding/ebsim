@@ -1,0 +1,97 @@
+# Pinned llama.cpp release for converting, quantizing and serving the model.
+#
+# One tag covers all three: convert_hf_to_gguf.py and the gguf package come from the tag's
+# source archive (gguf-py/), llama-quantize and llama-server from the tag's release assets.
+# Every SHA-256 below was checked against the downloaded bytes when the pin was set.
+
+[llama_cpp]
+tag = "b12651"
+commit = "f5e6915c28f10330885fcb9243a93ae98d3115ab"
+release_url = "https://github.com/ggml-org/llama.cpp/releases/download/b12651"
+source_url = "https://github.com/ggml-org/llama.cpp/archive/refs/tags/b12651.tar.gz"
+source_sha256 = "f98dbe546ef7633d38400648244b981e9ef36edf4ac140c3c9721fb37f483702"
+gguf_version = "0.19.0"
+
+# Release assets holding llama-server and llama-quantize, one per OS, architecture and variant.
+# variant "cpu" is the portable build (on macOS arm64 it includes Metal); the CUDA builds serve
+# NVIDIA GPUs (and the benchmark VM). A CUDA build ships without the CUDA runtime, so it lists
+# the runtime archive as a part: optional `parts = [{ asset, size, sha256 }]`, each unpacked into
+# the same folder as the server archive.
+
+[[server]]
+os = "macos"
+arch = "arm64"
+variant = "cpu"
+asset = "llama-b12651-bin-macos-arm64.tar.gz"
+size = 16644358
+sha256 = "264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2"
+
+[[server]]
+os = "macos"
+arch = "x64"
+variant = "cpu"
+asset = "llama-b12651-bin-macos-x64.tar.gz"
+size = 12434934
+sha256 = "34c19771545479a783d3b68c446383ab703033890c052d3ff0b860a5c9f59e56"
+
+[[server]]
+os = "linux"
+arch = "x64"
+variant = "cpu"
+asset = "llama-b12651-bin-ubuntu-x64.tar.gz"
+size = 23297838
+sha256 = "17b242259181d5b1b1f7719aba27929700a8b0dab39bfaef1b971a992b397b38"
+
+[[server]]
+os = "linux"
+arch = "arm64"
+variant = "cpu"
+asset = "llama-b12651-bin-ubuntu-arm64.tar.gz"
+size = 18813487
+sha256 = "b4a8d17e16a1b42f6a1395dc5cd6967ec0d98005eb3be85b7eb893b082306ed4"
+
+[[server]]
+os = "windows"
+arch = "x64"
+variant = "cpu"
+asset = "llama-b12651-bin-win-cpu-x64.zip"
+size = 25096571
+sha256 = "b2d794fa7587aba29f654d717ff9b73e31caeabf50a7766692903008bbe0855d"
+
+[[server]]
+os = "windows"
+arch = "arm64"
+variant = "cpu"
+asset = "llama-b12651-bin-win-cpu-arm64.zip"
+size = 13190749
+sha256 = "756a62761e476536f007c866d46fa14125f6ca32d98cee6af14685659bd9f244"
+
+[[server]]
+os = "linux"
+arch = "x64"
+variant = "cuda-12.8"
+asset = "llama-b12651-bin-ubuntu-cuda-12.8-x64.tar.gz"
+size = 220195495
+sha256 = "cb099350c6a025e67eefaa13f2b67b2dcce53e38a0da22476e070d166ef367ea"
+parts = [
+  { asset = "cudart-llama-b12651-bin-ubuntu-cuda-12.8-x64.tar.gz", size = 594371475, sha256 = "485df8f0b0ab30c15807d25fd23a821aeaef62a3947722c683429491a5e0d027" },
+]
+
+[[server]]
+os = "windows"
+arch = "x64"
+variant = "cuda-12.4"
+asset = "llama-b12651-bin-win-cuda-12.4-x64.zip"
+size = 358031654
+sha256 = "1a6c090f76fab41260b5b7597c6fb1add1fad2efaac692ae2673a22366220a29"
+# Upstream names the runtime archive without the tag.
+parts = [
+  { asset = "cudart-llama-bin-win-cuda-12.4-x64.zip", size = 391443627, sha256 = "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6" },
+]
+
+# Original batch-512 weights and the inference archive for the internal v3 package.
+[hf_checkpoint]
+asset = "BUSTA-IFCE-Qwen3-0.6B-safetensors.tar.gz"
+size = 950806828
+sha256 = "8b55fab200486630aee45124a3e89c9f61c4160cdc0c687e0c20b10612be4111"
+weights_sha256 = "57bf2ac3ce5a116c38b63d04edba67bf40248ec361b2b5f46fcdafe1881e779e"

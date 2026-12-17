@@ -1,0 +1,61 @@
+// Build only the standalone entry point and shared runtime at the Java 21 API level.
+def ghidraInstall = file(System.getenv('GHIDRA_INSTALL_DIR') ?: property('GHIDRA_INSTALL_DIR'))
+// Archives uses Commons Compress for ZIP central-directory and tar header validation.
+def genericLib = new File(ghidraInstall, 'Ghidra/Framework/Generic/lib')
+def runtimeLibraries = ['gson', 'commons-compress', 'commons-io', 'commons-lang3', 'commons-codec']
+	.collectEntries { name ->
+		[(name): fileTree(genericLib) { include "${name}-*.jar" }]
+}
+def embedding = 'src/main/java/ghidra/features/bsim/embedding'
+def compileServeJava = tasks.register('compileServeJava', JavaCompile) {
+	source = fileTree(embedding) {
+		include 'engine/launcher/*.java'
+		include 'identity/FingerprintManifest.java', 'identity/FingerprintMatcher.java'
+		include([
+			'EngineCli', 'ServeOptions', 'ForegroundServer', 'ForegroundReadiness', 'EngineFiles', 'EngineLog',
+			'EngineManifest', 'ManifestFile', 'EngineSettings', 'EngineIsolation', 'EngineCache',
+			'EngineDefaults', 'EngineConfig', 'BuiltinAddress', 'EngineBuild', 'BuildSelector',
+			'Platform', 'NvidiaDriver', 'ProgressListener', 'DownloadConsent', 'Downloader',
+			'FileDigest', 'Archives', 'TarMembers', 'StartLock'
+		].collect { "engine/${it}.java" })
+	}
+	// The Ghidra-only adapter is needed at compile time for the built-in manifest reader.
+	classpath = files(tasks.named('compileJava', JavaCompile).flatMap { it.destinationDirectory },
+		runtimeLibraries.values())
+	destinationDirectory = layout.buildDirectory.dir('classes/java/serve')
+	options.release = 21
+}
+
+def serveRuntimeJar = tasks.register('serveRuntimeJar', Jar) {
+	archiveFileName = 'ebsim-serve.jar'
+	destinationDirectory = layout.buildDirectory.dir('serve')
+	manifest.attributes('Main-Class': 'ghidra.features.bsim.embedding.engine.EngineCli')
+	from(compileServeJava.flatMap { it.destinationDirectory })
+	runtimeLibraries.each { name, library ->
+		from({ zipTree(library.singleFile) }) {
+			exclude 'META-INF/MANIFEST.MF', 'META-INF/versions/**'
+			eachFile { details ->
+				if (details.relativePath.pathString in ['META-INF/LICENSE.txt', 'META-INF/NOTICE.txt']) {
+					details.name = "${name}-${details.name}"
+				}
+			}
+		}
+	}
+	from(new File(ghidraInstall, 'licenses/Apache_License_2.0.txt')) {
+		into 'META-INF'
+		rename { 'LICENSE-gson.txt' }
+	}
+}
+
+tasks.named('buildExtension', Zip) {
+	from('scripts/serve-embedding-model') {
+		into "${project.name}/scripts"
+		filePermissions { unix('755') }
+	}
+	from('scripts/serve-embedding-model.ps1') {
+		into "${project.name}/scripts"
+	}
+	from(serveRuntimeJar.flatMap { it.archiveFile }) {
+		into "${project.name}/scripts"
+	}
+}

@@ -1,0 +1,70 @@
+# Start the service with compose-up to validate the GPU UUID before device assignment.
+services:
+  ebsim:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,mode=1777
+    environment:
+      EBSIM_HOME: /opt/ebsim/module
+      EBSIM_ARTIFACT_DIR: /opt/ebsim/artifacts
+      EBSIM_CACHE_DIR: /var/cache/ebsim
+      EBSIM_KEY_FILE: /run/secrets/ebsim_api_key
+      EBSIM_GPU_UUID: "${EBSIM_GPU_UUID:?set EBSIM_GPU_UUID to one full NVIDIA GPU UUID}"
+      EBSIM_PORT: "8080"
+      EBSIM_CONTEXT: "${EBSIM_CONTEXT:-32768}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+    volumes:
+      - type: bind
+        source: "${EBSIM_HOME:?set EBSIM_HOME to the unpacked module folder}"
+        target: /opt/ebsim/module
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${EBSIM_ARTIFACT_DIR:?set EBSIM_ARTIFACT_DIR to the staged artifact folder}"
+        target: /opt/ebsim/artifacts
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${EBSIM_CACHE_DIR:?set EBSIM_CACHE_DIR to a writable cache folder}"
+        target: /var/cache/ebsim
+        bind:
+          create_host_path: false
+    secrets:
+      - source: ebsim_api_key
+        target: ebsim_api_key
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              capabilities: [gpu]
+              device_ids: ["${EBSIM_GPU_UUID:?set EBSIM_GPU_UUID to one full NVIDIA GPU UUID}"]
+    ports:
+      - target: 8080
+        published: "${EBSIM_HOST_PORT:?set EBSIM_HOST_PORT to a free host port}"
+        host_ip: "127.0.0.1"
+        protocol: tcp
+    networks: [ebsim]
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "2", "--noproxy", "*", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      start_period: 120s
+      retries: 12
+
+networks:
+  ebsim:
+    driver: bridge
+
+secrets:
+  ebsim_api_key:
+    file: "${EBSIM_KEY_FILE:?set EBSIM_KEY_FILE to the owner-only key file}"
