@@ -30,6 +30,7 @@ import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -65,6 +66,8 @@ import ghidra.util.DefaultErrorLogger;
 import ghidra.util.Msg;
 
 class BuiltinResolutionTest {
+	private static final String PROBE_TIMEOUT = ModelServerEmbeddingProvider.PROBE_TIMEOUT_SECONDS_PROPERTY;
+	private static final String PROBE_ATTEMPTS = ModelServerEmbeddingProvider.PROBE_ATTEMPTS_PROPERTY;
 	private static final BuiltinAddress ADDRESS = new BuiltinAddress("Q8_0", 32768);
 	private static final String ALIAS = EngineDefaults.MODEL_ALIAS;
 	private static final int DIMENSION = 4;
@@ -601,11 +604,77 @@ class BuiltinResolutionTest {
 	}
 
 	@Test
+	void firstFingerprintTimeoutRetriesWithMoreTime() throws Exception {
+		withProbeLimits("1", () -> {
+			EngineEndpoint endpoint = startBeforeFingerprint(2);
+			assertEquals(ADDRESS.format(), configure(ADDRESS).serverAddress());
+			assertEquals(2, probeCount(endpoint));
+		});
+	}
+
+	@Test
+	void repeatedFingerprintTimeoutTellsTheUserToTryAgain() throws Exception {
+		withProbeLimits("4", () -> {
+			EngineEndpoint endpoint = startBeforeFingerprint(10);
+			String message = BuiltinEngineResolver.callWithOptions(new EngineRunOptions(local, DownloadConsent.NEVER),
+				() -> assertThrows(SearchQueryException.class,
+					() -> ModelServerEmbeddingProvider.forSearch(config(ADDRESS))).getMessage());
+			assertTrue(message.contains("The built-in engine was too slow to answer"), message);
+			assertTrue(message.contains("Try again."), message);
+			assertFalse(message.contains("did not pass"), message);
+			assertFalse(message.contains("could not start"), message);
+			assertEquals(2, probeCount(endpoint));
+			assertFalse(Files.exists(config(ADDRESS).directory()));
+
+			FingerprintChecker.forget(ModelServerEmbeddingProvider.forBuiltin(ADDRESS, endpoint, DIMENSION));
+			System.setProperty(PROBE_ATTEMPTS, "1");
+			assertThrows(IOException.class, () -> configure(ADDRESS));
+			assertEquals(3, probeCount(endpoint));
+
+			Files.delete(runDir(endpoint).resolve("stub-fingerprint-delay"));
+			assertEquals(ADDRESS.format(), configure(ADDRESS).serverAddress());
+			assertEquals(4, probeCount(endpoint));
+		});
+	}
+
+	private EngineEndpoint startBeforeFingerprint(int delaySeconds) throws IOException {
+		EngineEndpoint endpoint = engine.ensureRunning(
+			engine.configFor(ADDRESS.quant(), ADDRESS.contextTokens()), local, DownloadConsent.NEVER,
+			(file, done, total) -> {}, () -> false);
+		Files.writeString(runDir(endpoint).resolve("stub-fingerprint-delay"),
+			Integer.toString(delaySeconds));
+		return endpoint;
+	}
+
+	private void withProbeLimits(String attempts, Executable test) {
+		String oldTimeout = System.setProperty(PROBE_TIMEOUT, "1");
+		String oldAttempts = System.setProperty(PROBE_ATTEMPTS, attempts);
+		try {
+			assertDoesNotThrow(test);
+		}
+		finally {
+			restoreProperty(PROBE_TIMEOUT, oldTimeout);
+			restoreProperty(PROBE_ATTEMPTS, oldAttempts);
+		}
+	}
+
+	private static void restoreProperty(String key, String oldValue) {
+		if (oldValue == null) {
+			System.clearProperty(key);
+		}
+		else {
+			System.setProperty(key, oldValue);
+		}
+	}
+
+	@Test
 	void refusesToConfigureAnEndpointThatFailsTheFingerprint() throws Exception {
 		Path manifest = Path.of(System.getProperty(FingerprintManifest.MANIFEST_PROPERTY));
 		Files.writeString(manifest, Files.readString(manifest).replace("[1,0,0,0]", "[0,1,0,0]"));
 		String message = assertThrows(IOException.class, () -> configure(ADDRESS)).getMessage();
 		assertTrue(message.contains("did not pass the model fingerprint check"));
+		assertTrue(message.contains("runs a different model"), message);
+		assertEquals(1, probeCount(endpoint()));
 		assertTrue(message.contains(runDir(endpoint()).resolve("launcher.log").toString()));
 		assertFalse(Files.exists(config(ADDRESS).directory()));
 	}
@@ -633,7 +702,7 @@ class BuiltinResolutionTest {
 		IOException failure = assertThrows(IOException.class, () -> configure(ADDRESS));
 		try (var writer = HeadlessResultWriter.open(null, false)) {
 			String error = writer.writeError("configure-db", failure);
-			assertTrue(error.contains("The built-in engine did not pass the model fingerprint check"), error);
+			assertTrue(error.contains("The server's model could not be checked"), error);
 			assertTrue(error.contains("HTTP 401"), error);
 			assertFalse(error.contains(endpoint.baseUri().getRawAuthority()), error);
 		}

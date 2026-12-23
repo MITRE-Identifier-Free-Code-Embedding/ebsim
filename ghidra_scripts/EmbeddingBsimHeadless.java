@@ -192,6 +192,8 @@ public class EmbeddingBsimHeadless extends HeadlessScript {
 		Program program = requireProgram();
 		EmbeddingDatabaseConfig config = openConfig(args);
 		IdentityGuard.report(config, monitor);
+		// Release the script's implicit read-only transaction before starting the owning batch.
+		end(true);
 		SourceMatchPlan plan = nameService.planRenames(program, config, nameOptions(args), monitor);
 		RenameApplyResult result = nameService.applyRenames(program, plan.renames(), monitor);
 		nameService.writeUndoLog(result.undoRecords(), undoLog);
@@ -203,6 +205,7 @@ public class EmbeddingBsimHeadless extends HeadlessScript {
 		args.dbPath();
 		Program program = requireProgram();
 		SourceMatchUndoBatch batch = nameService.readUndoLog(program, args.path("undo-log"));
+		end(true);
 		UndoApplyResult result = nameService.undoRenames(program, batch, monitor);
 		return writer.writeUndoApplied(result);
 	}
@@ -291,6 +294,10 @@ public class EmbeddingBsimHeadless extends HeadlessScript {
 
 	private SourceMatchNameOptions nameOptions(HeadlessArguments args) {
 		SourceMatchNameOptions defaults = SourceMatchNameOptions.defaults();
+		if (args.has("min-margin") && args.has("min-similarity")) {
+			throw new IllegalArgumentException("Choose either --min-margin or --min-similarity");
+		}
+		Double minMargin = args.has("min-margin") ? args.doubleValue("min-margin", 0) : null;
 		return new SourceMatchNameOptions(
 			args.intValue("min-binary-tokens", defaults.minBinaryTokens()),
 			minSourceTokens(args, defaults.minSourceTokens()),
@@ -299,7 +306,7 @@ public class EmbeddingBsimHeadless extends HeadlessScript {
 			mutualTopFilter(args.optional("mutual-top", defaults.mutualFilter().name())),
 			SourceMatchSourceMode.parse(args.optional("source-mode",
 				defaults.sourceMode().name())),
-			args.flag("overwrite-existing-names"));
+			args.flag("overwrite-existing-names"), minMargin);
 	}
 
 	private int minMatchTokens(HeadlessArguments args) {

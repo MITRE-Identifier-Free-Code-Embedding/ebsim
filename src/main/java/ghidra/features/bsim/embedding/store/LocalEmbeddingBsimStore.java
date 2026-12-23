@@ -845,6 +845,30 @@ public final class LocalEmbeddingBsimStore {
 				.next();
 	}
 
+	/** Returns the exact top two distinct name authorities in the selected scope for each query. */
+	public BsimLikeResponse queryExactNameSources(List<BsimLikeFunction> functions,
+			EmbeddingProvider provider, StoredFunctionSearchSpec spec, TaskMonitor monitor)
+			throws IOException, CancelledException {
+		List<EmbeddingVector> vectors = embedQueries(functions, provider);
+		try (LuceneEmbeddingIndex index = ensureSearchIndex(monitor)) {
+			List<List<VectorSearchHit>> hits = index == null
+				? Collections.nCopies(functions.size(), List.of())
+				: index.exactNameMatches(functions, vectors, spec, monitor);
+			List<BsimLikeSimilarityResult> results = new ArrayList<>(functions.size());
+			Set<String> uniqueMatches = new HashSet<>();
+			int totalMatches = 0;
+			for (int i = 0; i < functions.size(); i++) {
+				List<BsimLikeSimilarityNote> notes = toSimilarityNotes(hits.get(i));
+				for (BsimLikeSimilarityNote note : notes) {
+					uniqueMatches.add(note.function().stableId());
+				}
+				totalMatches += notes.size();
+				results.add(new BsimLikeSimilarityResult(functions.get(i), notes.size(), notes));
+			}
+			return new BsimLikeResponse(functions.size(), totalMatches, uniqueMatches.size(), results);
+		}
+	}
+
 	public LinkedHashMap<String, BsimLikeResponse> queryByScopes(List<BsimLikeFunction> functions,
 			EmbeddingProvider provider, int maxMatches,
 			LinkedHashMap<String, StoredFunctionSearchScope> scopes, TaskMonitor monitor)
@@ -868,11 +892,7 @@ public final class LocalEmbeddingBsimStore {
 		if (specs.isEmpty()) {
 			throw new IllegalArgumentException("at least one search spec is required");
 		}
-		List<EmbeddingVector> vectors = provider.embedAll(functions, EmbeddingPurpose.QUERY);
-		if (vectors.size() != functions.size()) {
-			throw new IOException("Embedding provider returned " + vectors.size() +
-				" vectors for " + functions.size() + " query functions");
-		}
+		List<EmbeddingVector> vectors = embedQueries(functions, provider);
 		try (LuceneEmbeddingIndex index = ensureSearchIndex(monitor)) {
 			monitor.initialize(Math.max(1, functions.size() * specs.size()));
 			ProgressEstimate eta = ProgressEstimate.start(functions.size() * specs.size());
@@ -883,6 +903,21 @@ public final class LocalEmbeddingBsimStore {
 			}
 			return responses;
 		}
+	}
+
+	private static List<EmbeddingVector> embedQueries(List<BsimLikeFunction> functions,
+			EmbeddingProvider provider) throws IOException {
+		List<EmbeddingVector> vectors = provider.embedAll(functions, EmbeddingPurpose.QUERY);
+		if (vectors.size() != functions.size()) {
+			throw new IOException("Embedding provider returned " + vectors.size() +
+				" vectors for " + functions.size() + " query functions");
+		}
+		return vectors;
+	}
+
+	private static List<BsimLikeSimilarityNote> toSimilarityNotes(List<VectorSearchHit> hits) {
+		return hits.stream().map(hit -> new BsimLikeSimilarityNote(hit.function(),
+			hit.similarity(), hit.similarity())).toList();
 	}
 
 	private BsimLikeResponse queryWithVectors(List<BsimLikeFunction> functions,
@@ -902,12 +937,8 @@ public final class LocalEmbeddingBsimStore {
 			Predicate<BsimLikeFunction> effectivePostFilter =
 				StoredFunctionSearchFilters.and(spec.postFilter(), selfFilter);
 			List<BsimLikeSimilarityNote> notes =
-				index == null ? List.of() : index.search(vectors.get(i), maxMatches,
-					spec.scope(), function.stableId(), effectivePostFilter)
-						.stream()
-						.map(hit -> new BsimLikeSimilarityNote(hit.function(),
-							hit.similarity(), hit.similarity()))
-						.toList();
+				index == null ? List.of() : toSimilarityNotes(index.search(vectors.get(i),
+					maxMatches, spec.scope(), function.stableId(), effectivePostFilter));
 			for (BsimLikeSimilarityNote note : notes) {
 				uniqueMatches.add(note.function().stableId());
 			}

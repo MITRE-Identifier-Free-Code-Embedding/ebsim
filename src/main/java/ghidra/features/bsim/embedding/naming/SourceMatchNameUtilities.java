@@ -17,6 +17,7 @@ import java.util.Set;
 
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.symbol.Namespace;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolUtilities;
 import ghidra.util.exception.InvalidInputException;
@@ -63,7 +64,7 @@ public final class SourceMatchNameUtilities {
 		String candidate = base;
 		int attempt = 0;
 		while (plannedNames.contains(candidate) ||
-			existingNameBelongsToOtherFunction(program, function, candidate)) {
+			existingNameBelongsToOtherFunction(program, function, candidate, program.getGlobalNamespace())) {
 			attempt++;
 			candidate = base + "_" + addressSuffix + (attempt == 1 ? "" : "_" + attempt);
 		}
@@ -71,10 +72,9 @@ public final class SourceMatchNameUtilities {
 		return candidate;
 	}
 
-	private static boolean existingNameBelongsToOtherFunction(Program program, Function function,
-			String name) {
-		for (Symbol symbol :
-			program.getSymbolTable().getLabelOrFunctionSymbols(name, program.getGlobalNamespace())) {
+	static boolean existingNameBelongsToOtherFunction(Program program, Function function,
+			String name, Namespace namespace) {
+		for (Symbol symbol : program.getSymbolTable().getLabelOrFunctionSymbols(name, namespace)) {
 			if (!symbol.getAddress().equals(function.getEntryPoint())) {
 				return true;
 			}

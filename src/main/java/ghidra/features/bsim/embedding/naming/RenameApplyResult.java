@@ -19,7 +19,13 @@ public record RenameApplyResult(
 	int renamed,
 	int unchanged,
 	int failed,
+	int stale,
 	List<SourceMatchUndo> undoRecords) {
+	public RenameApplyResult(int renamed, int unchanged, int failed,
+			List<SourceMatchUndo> undoRecords) {
+		this(renamed, unchanged, failed, 0, undoRecords);
+	}
+
 	public RenameApplyResult {
 		undoRecords = List.copyOf(undoRecords);
 	}

@@ -400,6 +400,11 @@ public final class HeadlessResultWriter implements AutoCloseable {
 		object.addProperty("matchName", rename.sourceMatch().functionName());
 		object.addProperty("matchStableId", rename.sourceMatch().stableId());
 		object.addProperty("similarity", rename.similarity());
+		if (rename.runnerUp() != null) {
+			object.addProperty("runnerUpStableId", rename.runnerUp().function().stableId());
+			object.addProperty("runnerUpSimilarity", rename.runnerUp().similarity());
+			object.addProperty("margin", rename.similarity() - rename.runnerUp().similarity());
+		}
 		object.addProperty("mutualTop", rename.mutualStatus().name());
 		object.addProperty("nameAuthority", rename.sourceMatch().canProvideName());
 	}

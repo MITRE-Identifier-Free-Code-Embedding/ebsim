@@ -21,10 +21,11 @@ import java.net.ProxySelector;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLDecoder;
-import java.net.http.HttpTimeoutException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.time.Duration;
@@ -43,6 +44,7 @@ import com.google.gson.*;
 
 import ghidra.features.bsim.embedding.engine.BuiltinAddress;
 import ghidra.features.bsim.embedding.engine.BuiltinEngineResolver;
+import ghidra.features.bsim.embedding.engine.BuiltinEngineResolver.FingerprintCheckException;
 import ghidra.features.bsim.embedding.engine.EngineDefaults;
 import ghidra.features.bsim.embedding.engine.EngineEndpoint;
 import ghidra.features.bsim.embedding.identity.InputRule;
@@ -71,6 +73,7 @@ public final class ModelServerEmbeddingProvider implements EmbeddingProvider {
 	public static final int DEFAULT_PROBE_TIMEOUT_SECONDS = 30;
 	public static final int DEFAULT_PROBE_ATTEMPTS = 2;
 	private static final int MAX_PROBE_TIMEOUT_SECONDS = 300;
+	private static final int FIRST_PROBE_TIMEOUT_MULTIPLIER = 4;
 	static final String PROBE_INPUT = "int bsim_embedding_probe(void) { return 0; }\n";
 	/** The rule the server check sends its probe under. */
 	private static final InputRule CHECK_RULE = InputRule.DEFAULT;
@@ -277,7 +280,7 @@ public final class ModelServerEmbeddingProvider implements EmbeddingProvider {
 			reason = failure instanceof InterruptedException ? "The request was interrupted."
 				: failure instanceof ConnectException ? "Connection refused." : "The engine did not answer.";
 		}
-		String detail = starting
+		String detail = starting && !(failure instanceof FingerprintCheckException)
 			? "because the built-in engine could not start. " + reason
 			: "using the built-in engine (" + EngineDefaults.MODEL_ALIAS + "). " + reason;
 		var result = new SearchQueryException(
@@ -520,6 +523,12 @@ public final class ModelServerEmbeddingProvider implements EmbeddingProvider {
 	 */
 	public float[][] embedProbeVectors(List<String> probes)
 			throws IOException, InterruptedException {
+		return embedProbeVectors(probes, false);
+	}
+
+	/** Gives the first built-in probe one longer retry after a response timeout. */
+	public float[][] embedProbeVectors(List<String> probes, boolean firstBuiltinProbe)
+			throws IOException, InterruptedException {
 		List<String> texts = new ArrayList<>(probes.size());
 		for (String probe : probes) {
 			texts.add(prepare(inputRule, probe));
@@ -529,9 +538,12 @@ public final class ModelServerEmbeddingProvider implements EmbeddingProvider {
 		Duration limit = Duration.ofSeconds(configuredInt(PROBE_TIMEOUT_SECONDS_PROPERTY,
 			DEFAULT_PROBE_TIMEOUT_SECONDS, MAX_PROBE_TIMEOUT_SECONDS));
 		Duration timeout = limit.compareTo(requestTimeout) <= 0 ? limit : requestTimeout;
+		Duration longerLimit = timeout.multipliedBy(FIRST_PROBE_TIMEOUT_MULTIPLIER);
+		Duration retryTimeout = longerLimit.compareTo(requestTimeout) <= 0
+			? longerLimit : requestTimeout;
 		String body = buildEmbeddingRequestBody(modelId, texts);
 		List<float[]> vectors = withConnection(target -> postWithRetries(body,
-			attempts, timeout, target, response -> {
+			attempts, timeout, firstBuiltinProbe ? retryTimeout : timeout, target, response -> {
 				List<float[]> parsed = parseRawEmbeddings(response);
 				requireCount(parsed.size(), texts.size());
 				return parsed;
@@ -1398,11 +1410,21 @@ public final class ModelServerEmbeddingProvider implements EmbeddingProvider {
 	 */
 	private <T> T postWithRetries(String body, int maxAttempts, Duration timeout, Connection target,
 			ResponseReader<T> reader) throws IOException, InterruptedException {
+		return postWithRetries(body, maxAttempts, timeout, timeout, target, reader);
+	}
+
+	private <T> T postWithRetries(String body, int maxAttempts, Duration timeout,
+			Duration firstTimeoutRetry, Connection target, ResponseReader<T> reader)
+			throws IOException, InterruptedException {
 		for (int attempt = 1; attempt <= maxAttempts; attempt++) {
 			try {
 				return reader.read(postEmbeddings(body, timeout, target));
 			}
 			catch (IOException e) {
+				if (attempt == 1 && firstTimeoutRetry.compareTo(timeout) > 0 && isResponseTimeout(e)) {
+					Thread.sleep(RETRY_BACKOFF_MILLIS);
+					return reader.read(postEmbeddings(body, firstTimeoutRetry, target));
+				}
 				if (attempt == maxAttempts || !canRetrySameBatch(e)) {
 					throw e;
 				}
@@ -1758,6 +1780,11 @@ public final class ModelServerEmbeddingProvider implements EmbeddingProvider {
 			return status == 408 || status == 429 || isTransientServerError(status);
 		}
 		return false;
+	}
+
+	/** Whether a request timed out waiting for a response after connecting. */
+	public static boolean isResponseTimeout(Throwable failure) {
+		return failure instanceof HttpTimeoutException && !(failure instanceof HttpConnectTimeoutException);
 	}
 
 	/** 5xx except 501 Not Implemented and 505 HTTP Version Not Supported, which never pass. */

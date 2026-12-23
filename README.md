@@ -167,6 +167,27 @@ later, and can reuse the built-in engine's verified files. Start the server in a
 verify the connection on the setup guide's **Check** step. See
 [Run the embedding server in a terminal](docs/SERVE.md).
 
+#### Troubleshoot fingerprint timeouts
+
+If EBSim says the built-in engine was too slow to answer the fingerprint check, try the same
+action again. The first probe for a launcher in a Ghidra session gets one longer retry if the
+request times out. By default, that retry waits up to 120 seconds.
+
+If the timeout keeps happening, add the following JVM settings to `support/launch.properties`
+in your Ghidra installation. Then restart Ghidra or rerun the headless command.
+
+```properties
+VMARGS=-Dghidra.bsim.embedding.probeTimeoutSeconds=240
+VMARGS=-Dghidra.bsim.embedding.probeAttempts=2
+```
+
+- `ghidra.bsim.embedding.probeTimeoutSeconds` sets the normal per-attempt limit in seconds
+  (1 to 300, default 30). The first built-in probe's longer retry uses four times this limit,
+  capped at the provider's request limit of 300 seconds.
+- `ghidra.bsim.embedding.probeAttempts` sets the number of attempts for transient failures
+  (1 to 4, default 2). EBSim uses one longer retry after the first built-in probe times out
+  whenever the request limit allows more time.
+
 ### External Server
 
 #### Verify the Server
@@ -374,6 +395,15 @@ BSim -> Embedding -> Apply Stored Match Names to Current Program...
 BSim -> Embedding -> Undo Last Stored Match Names
 ```
 
+**Known limitations**
+
+Apply shares two timing limitations with Ghidra's own background commands.
+
+- A Ghidra edit that starts just as Apply begins can join the batch. Apply may
+  overwrite that edit, and if the edit aborts, Ghidra rolls back the whole batch.
+- If another background write is already waiting, an edit started from the
+  Ghidra window during Apply can make the window wait until Apply ends.
+
 Optional decompiler hover suggestions:
 
 ```text
@@ -501,15 +531,16 @@ source function or a pseudo-C function from another ingested binary; `Yes` means
 best current-program pseudo-C match is the original function. Blank means the reciprocal check is not
 available for the current row/match scope.
 
-The stored-match rename action decompiles each non-stub function in the current program, searches
-name-source records except pseudo-C records from the current program, and applies the best stored
-name that passes the selected filters. Candidate names may be restricted to all name sources, source
-repos only, or other binaries only.
+The stored-match rename action searches name sources outside the current program's pseudo-C.
+By default, both functions need at least 12 code tokens and the first match must score at least
+0.020 above the runner-up. Existing names are preserved by default. Candidate sources can be
+restricted to source repositories or other binaries.
 
-Before applying renames, the action opens a scrollable review dialog with one checkbox per proposed
-rename, side-by-side current/proposed names, match metadata, and a side-by-side colored body preview
-for the selected row. Applied renames also prepend a function-entry plate comment describing the
-stored match while preserving any existing plate comment below it.
+The review opens with every row unchecked. Compare the current and proposed names, the match
+scores, and the side-by-side code for the selected row. Check the names you want and click
+**Apply selected names**. The action skips functions that changed after review or whose proposed
+name is now in use. Applied names get a function-entry plate comment describing the stored match,
+followed by any existing plate comment.
 
 Undo is intentionally conservative. It restores only the most recent rename batch from the current
 Ghidra session, restores the previous plate comment, and only touches functions whose names still

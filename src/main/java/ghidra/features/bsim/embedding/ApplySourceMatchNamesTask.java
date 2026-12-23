@@ -26,14 +26,16 @@ final class ApplySourceMatchNamesTask extends Task {
 	private final Program program;
 	private final EmbeddingDatabaseConfig config;
 	private final SourceMatchNameOptions options;
+	private final long programGeneration;
 
 	ApplySourceMatchNamesTask(EmbeddingBSimPlugin plugin, Program program,
-			EmbeddingDatabaseConfig config, SourceMatchNameOptions options) {
+			EmbeddingDatabaseConfig config, SourceMatchNameOptions options, long programGeneration) {
 		super("Embedding BSim Apply Stored Match Names", true, true, false);
 		this.plugin = plugin;
 		this.program = program;
 		this.config = config;
 		this.options = options;
+		this.programGeneration = programGeneration;
 	}
 
 	@Override
@@ -55,7 +57,8 @@ final class ApplySourceMatchNamesTask extends Task {
 				ProgressEstimate eta = ProgressEstimate.start(functions.size());
 				for (Function function : functions) {
 					monitor.checkCancelled();
-					if (!options.overwriteExistingNames() && !EmbeddingBSimPlugin.hasDefaultFunctionName(function)) {
+					if (!options.overwriteExistingNames() &&
+						!StoredMatchNameService.hasDefaultFunctionName(function)) {
 						skippedExistingNames++;
 						eta.increment(monitor);
 						continue;
@@ -83,22 +86,29 @@ final class ApplySourceMatchNamesTask extends Task {
 				return;
 			}
 
-				LocalEmbeddingBsimStore store = LocalEmbeddingBsimStore.open(config);
-				String currentProgramExecutableMd5 = FunctionPayloadExtractor.executableMd5(program);
-				StoredFunctionSearchScope currentProgramScope =
-					StoredFunctionSearchScope.currentProgramPseudoC(currentProgramExecutableMd5);
-				StoredFunctionSearchSpec candidateSpec =
-					options.sourceMode().toSearchSpec(currentProgramExecutableMd5);
-				ModelServerEmbeddingProvider provider =
-					ModelServerEmbeddingProvider.forSearch(config, plugin::createEmbeddingProvider);
-				BsimLikeResponse response = store.query(payloads, provider,
-					EmbeddingBSimPlugin.DEFAULT_MAX_MATCHES, candidateSpec, monitor);
-				List<SourceMatchRename> renames;
+			LocalEmbeddingBsimStore store = LocalEmbeddingBsimStore.open(config);
+			String currentProgramExecutableMd5 = FunctionPayloadExtractor.executableMd5(program);
+			StoredFunctionSearchScope currentProgramScope =
+				StoredFunctionSearchScope.currentProgramPseudoC(currentProgramExecutableMd5);
+			StoredFunctionSearchSpec candidateSpec =
+				options.sourceMode().toSearchSpec(currentProgramExecutableMd5);
+			ModelServerEmbeddingProvider provider =
+				ModelServerEmbeddingProvider.forSearch(config, plugin::createEmbeddingProvider);
+			var nameService = new StoredMatchNameService();
+			BsimLikeResponse response = nameService.queryRenameCandidates(store, payloads, provider,
+				EmbeddingBSimPlugin.DEFAULT_MAX_MATCHES, candidateSpec, options, monitor);
+			List<SourceMatchRename> renames = new ArrayList<>();
 			try (StoredFunctionTopMatchResolver resolver =
 				options.mutualFilter() == MutualTopFilter.ALL ? null :
 					store.createTopMatchResolver(monitor)) {
-				renames = plugin.buildSourceMatchRenames(program, queryFunctions, response,
-					currentProgramScope, resolver, options, monitor);
+				for (SourceMatchRename rename : nameService.buildSourceMatchRenames(program,
+					queryFunctions, response, currentProgramScope, resolver, options, monitor)) {
+					monitor.checkCancelled();
+					SourceMatchRename reviewed = rename.forReview(options.overwriteExistingNames());
+					if (reviewed != null) {
+						renames.add(reviewed);
+					}
+				}
 			}
 			int skippedNoAllowedMatch = queryFunctions.size() - renames.size();
 			SourceMatchRenameSummary summary = new SourceMatchRenameSummary(functions.size(),
@@ -109,10 +119,10 @@ final class ApplySourceMatchNamesTask extends Task {
 						"No stored matches passed the selected filters."));
 				return;
 			}
+			monitor.checkCancelled();
 			List<List<SourceMatchRename>> selectedRenameHolder = new ArrayList<>(1);
-			SwingUtilities.invokeAndWait(
-				() -> selectedRenameHolder.add(
-					plugin.chooseSourceMatchRenames(renames, summary, options)));
+			SwingUtilities.invokeAndWait(() -> selectedRenameHolder.add(isProgramCurrent() ?
+				plugin.chooseSourceMatchRenames(renames, summary, options) : null));
 			List<SourceMatchRename> selectedRenames = selectedRenameHolder.get(0);
 			if (selectedRenames == null) {
 				return;
@@ -123,18 +133,8 @@ final class ApplySourceMatchNamesTask extends Task {
 						"No stored-match renames were selected."));
 				return;
 			}
-				RenameApplyResult result = plugin.applyRenames(program, selectedRenames, monitor);
-				if (!result.undoRecords().isEmpty()) {
-					plugin.lastSourceMatchUndo = new SourceMatchUndoBatch(program, result.undoRecords());
-				}
-				plugin.clearHoverMatchCache();
-				SwingUtilities.invokeLater(() -> Msg.showInfo(this, plugin.getTool().getToolFrame(),
-						"Embedding BSim Apply Stored Match Names",
-					"Renamed " + result.renamed() + " functions.\n" +
-					"Unchecked candidates: " + (renames.size() - selectedRenames.size()) + "\n" +
-					"Skipped unchanged names: " + result.unchanged() + "\n" +
-					"Failed renames: " + result.failed() + "\n\n" +
-						"Use BSim -> Embedding -> Undo Last Stored Match Names to restore this batch."));
+			applySelectedRenames(nameService, selectedRenames, renames.size() - selectedRenames.size(),
+				monitor);
 		}
 		catch (CancelledException e) {
 			throw e;
@@ -149,5 +149,35 @@ final class ApplySourceMatchNamesTask extends Task {
 					"Embedding BSim Apply Stored Match Names Error",
 					"Unable to apply stored match names", e));
 		}
+	}
+
+	private void applySelectedRenames(StoredMatchNameService nameService,
+			List<SourceMatchRename> selectedRenames, int unchecked, TaskMonitor monitor)
+			throws CancelledException {
+		RenameApplyResult result = StoredMatchWriteTask.run(plugin.getTool().getToolFrame(),
+			"Applying Stored Match Names", monitor,
+			writeMonitor -> nameService.applyReviewedRenames(program, selectedRenames, writeMonitor,
+				this::isProgramCurrent));
+		plugin.clearHoverMatchCache();
+		SwingUtilities.invokeLater(() -> {
+			boolean canUndo = !result.undoRecords().isEmpty() && !program.isClosed();
+			if (canUndo) {
+				plugin.lastSourceMatchUndo = new SourceMatchUndoBatch(program, result.undoRecords());
+			}
+			if (!isProgramCurrent()) {
+				return;
+			}
+			Msg.showInfo(this, plugin.getTool().getToolFrame(), "Embedding BSim Apply Stored Match Names",
+				"Renamed " + result.renamed() + " functions.\n" +
+				"Unchecked candidates: " + unchecked + "\n" +
+				"Skipped unchanged names: " + result.unchanged() + "\n" +
+				"Skipped changed functions or name conflicts: " + result.stale() + "\n" +
+				"Failed renames: " + result.failed() + (canUndo ? "\n\n" +
+					"Use BSim -> Embedding -> Undo Last Stored Match Names to restore this batch." : ""));
+		});
+	}
+
+	private boolean isProgramCurrent() {
+		return plugin.isRenameProgramCurrent(program, programGeneration);
 	}
 }

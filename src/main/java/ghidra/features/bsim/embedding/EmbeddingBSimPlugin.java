@@ -18,15 +18,19 @@ import ghidra.features.bsim.embedding.ui.*;
 import ghidra.features.bsim.embedding.util.*;
 
 
+import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
-import java.awt.BorderLayout;
+import java.awt.Container;
 import java.awt.Dimension;
 import java.awt.Font;
-import java.awt.GridLayout;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Insets;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.io.File;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -107,6 +111,8 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 	final Set<EmbeddingBSimResultsProvider> providers = new HashSet<>();
 	volatile Task currentTask;
 	volatile SourceMatchUndoBatch lastSourceMatchUndo;
+	private volatile long renameProgramGeneration;
+	private JDialog storedMatchReviewDialog;
 	private final EmbeddingDecompilerHover hoverService;
 	private final SetupWizardEntry setupWizard;
 	private ToggleDockingAction hoverToggleAction;
@@ -149,6 +155,10 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 	@Override
 	protected void programDeactivated(Program program) {
 		super.programDeactivated(program);
+		renameProgramGeneration++;
+		if (storedMatchReviewDialog != null) {
+			storedMatchReviewDialog.dispose();
+		}
 		if (program == reportedMcpProgram) {
 			reportMcpProgram(null);
 		}
@@ -1037,15 +1047,22 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 		if (config == null) {
 			return;
 		}
+		Program program = currentProgram;
+		long generation = renameProgramGeneration;
 		SourceMatchNameOptions options = askForSourceMatchNameOptions(config);
-		if (options == null) {
+		if (options == null || !isRenameProgramCurrent(program, generation)) {
 			return;
 		}
 		ApplySourceMatchNamesTask task =
-			new ApplySourceMatchNamesTask(this, currentProgram, config, options);
+			new ApplySourceMatchNamesTask(this, program, config, options, generation);
 		currentTask = task;
 		task.addTaskListener(new ClearCurrentTaskListener(this));
 		TaskLauncher.launch(task);
+	}
+
+	boolean isRenameProgramCurrent(Program program, long generation) {
+		return generation == renameProgramGeneration && program != null && program == currentProgram &&
+			!program.isClosed();
 	}
 
 	private void undoLastSourceMatchNames() {
@@ -1198,62 +1215,36 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 	}
 
 	private SourceMatchNameOptions askForSourceMatchNameOptions(EmbeddingDatabaseConfig config) {
-		JSpinner minBinaryTokens = new JSpinner(new SpinnerNumberModel(0, 0, 100000, 1));
-			JSpinner minMatchTokens = new JSpinner(new SpinnerNumberModel(0, 0, 100000, 1));
-			JSpinner minSimilarity =
-				new JSpinner(new SpinnerNumberModel(0.0, 0.0, 1.0, 0.01));
-			JTextField matchFilter = new JTextField(24);
-		JComboBox<MutualTopFilter> mutualFilter =
-			new JComboBox<>(MutualTopFilter.values());
-		JComboBox<SourceMatchSourceMode> sourceMode =
-			new JComboBox<>(SourceMatchSourceMode.values());
-		JCheckBox overwriteExistingNames =
-			new JCheckBox("Rename functions that already have non-default names", false);
-
-		JPanel panel = new JPanel(new GridLayout(0, 2, 6, 6));
-		panel.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
-		panel.add(new JLabel("Min binary tokens:"));
-		panel.add(minBinaryTokens);
-		panel.add(new JLabel("Min match tokens:"));
-		panel.add(minMatchTokens);
-		panel.add(new JLabel("Min similarity:"));
-		panel.add(minSimilarity);
-		panel.add(new JLabel("Match text filter:"));
-		panel.add(matchFilter);
-		panel.add(new JLabel("Candidate sources:"));
-		panel.add(sourceMode);
-		panel.add(new JLabel("Mutual top:"));
-		panel.add(mutualFilter);
-		panel.add(new JLabel("Overwrite names:"));
-		panel.add(overwriteExistingNames);
-		JTextArea note = new JTextArea("Database: " +
-			config.directory().toAbsolutePath() + "\nOnly records marked as name sources " +
-			"are eligible for automated renaming.");
-		note.setEditable(false);
-		note.setOpaque(false);
-		note.setLineWrap(true);
-		note.setWrapStyleWord(true);
-		note.setRows(3);
-		panel.add(new JLabel("Assumption:"));
-		panel.add(note);
+		var form = new SourceMatchNameOptionsForm(config.directory());
 
 		SourceMatchNameOptions[] selected = new SourceMatchNameOptions[1];
 		JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(tool.getToolFrame()),
 			"Apply Stored Match Names", java.awt.Dialog.ModalityType.APPLICATION_MODAL);
-		JButton okButton = new JButton("OK");
+		JButton okButton = new JButton("Find candidates");
 		JButton cancelButton = new JButton("Cancel");
 		okButton.addActionListener(event -> {
-			Object selectedMutual = mutualFilter.getSelectedItem();
-			Object selectedMode = sourceMode.getSelectedItem();
+			try {
+				form.minBinaryTokens.commitEdit();
+				form.minMatchTokens.commitEdit();
+				form.minMargin.commitEdit();
+			}
+			catch (java.text.ParseException e) {
+				Msg.showError(this, dialog, "Invalid rename filter",
+					"Enter non-negative token counts and a margin between 0 and 1.");
+				return;
+			}
+			Object selectedMutual = form.mutualFilter.getSelectedItem();
+			Object selectedMode = form.sourceMode.getSelectedItem();
 			selected[0] = new SourceMatchNameOptions(
-				(Integer) minBinaryTokens.getValue(),
-				(Integer) minMatchTokens.getValue(),
-				((Number) minSimilarity.getValue()).doubleValue(),
-				matchFilter.getText().trim(),
+				(Integer) form.minBinaryTokens.getValue(),
+				(Integer) form.minMatchTokens.getValue(),
+				0.0,
+				form.matchFilter.getText().trim(),
 				selectedMutual instanceof MutualTopFilter filter ? filter : MutualTopFilter.ALL,
 				selectedMode instanceof SourceMatchSourceMode mode ? mode :
 					SourceMatchSourceMode.ALL_NAME_SOURCES,
-				overwriteExistingNames.isSelected());
+				form.overwriteExistingNames.isSelected(),
+				((Number) form.minMargin.getValue()).doubleValue());
 			dialog.dispose();
 		});
 		cancelButton.addActionListener(event -> dialog.dispose());
@@ -1264,16 +1255,118 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 		buttons.add(okButton);
 		buttons.add(cancelButton);
 
-		JPanel content = new JPanel(new BorderLayout());
-		content.add(panel, BorderLayout.CENTER);
+		JPanel content = new JPanel(ConfigureDatabaseLayout.wrappingBorderLayout());
+		content.add(form, BorderLayout.CENTER);
 		content.add(buttons, BorderLayout.SOUTH);
 		dialog.setContentPane(content);
-		dialog.setMinimumSize(new Dimension(620, 340));
-		dialog.setPreferredSize(new Dimension(700, 365));
+		Dimension minimum = new Dimension(620, 0);
+		dialog.setMinimumSize(minimum);
+		dialog.setPreferredSize(new Dimension(700, 340));
 		dialog.pack();
-		dialog.setLocationRelativeTo(tool.getToolFrame());
-		dialog.setVisible(true);
+		try (ConfigureDatabaseDialogSizer sizer =
+			ConfigureDatabaseDialogSizer.install(dialog, content, minimum)) {
+			dialog.setLocationRelativeTo(tool.getToolFrame());
+			dialog.setVisible(true);
+		}
 		return selected[0];
+	}
+
+	static final class SourceMatchNameOptionsForm extends JPanel {
+		final JSpinner minBinaryTokens;
+		final JSpinner minMatchTokens;
+		final JSpinner minMargin;
+		final JTextField matchFilter;
+		final JComboBox<MutualTopFilter> mutualFilter;
+		final JComboBox<SourceMatchSourceMode> sourceMode;
+		final JCheckBox overwriteExistingNames;
+		final JTextArea note;
+
+		SourceMatchNameOptionsForm(Path directory) {
+			SourceMatchNameOptions defaults = SourceMatchNameOptions.defaults();
+			minBinaryTokens =
+				new JSpinner(new SpinnerNumberModel(defaults.minBinaryTokens(), 0, 100000, 1));
+			minMatchTokens =
+				new JSpinner(new SpinnerNumberModel(defaults.minSourceTokens(), 0, 100000, 1));
+			minMargin = new JSpinner(new SpinnerNumberModel(0.020, 0.0, 1.0, 0.005));
+			minMargin.setEditor(new JSpinner.NumberEditor(minMargin, "0.000"));
+			String marginHelp = "Minimum score difference between the best name source and the runner-up.";
+			minMargin.setToolTipText(marginHelp);
+			minMargin.getAccessibleContext().setAccessibleDescription(marginHelp);
+			matchFilter = new JTextField(24);
+			mutualFilter =
+				new JComboBox<>(MutualTopFilter.values());
+			sourceMode =
+				new JComboBox<>(SourceMatchSourceMode.values());
+			overwriteExistingNames =
+				new JCheckBox("Rename functions that already have non-default names", false);
+
+			setLayout(ConfigureDatabaseLayout.wrappingBorderLayout());
+			setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
+			String marginLabel = "Minimum score margin:";
+			int labelWidth = new JLabel(marginLabel).getPreferredSize().width + 12;
+			JPanel ranking = optionGrid(labelWidth);
+			addOption(ranking, 0, "Min binary tokens:", minBinaryTokens);
+			addOption(ranking, 1, "Min match tokens:", minMatchTokens);
+			addOption(ranking, 2, marginLabel, minMargin);
+
+			JTextArea guide = wrappedNote(
+				"Lowering the margin admits weaker matches, and the other filters narrow the list.");
+			guide.setBorder(BorderFactory.createEmptyBorder(0, 0, 8, 0));
+			JPanel settings = optionGrid(labelWidth);
+			addOption(settings, 0, "Match text filter:", matchFilter);
+			addOption(settings, 1, "Candidate sources:", sourceMode);
+			addOption(settings, 2, "Mutual top:", mutualFilter);
+			addOption(settings, 3, "Overwrite names:", overwriteExistingNames);
+			JPanel filters = new JPanel(ConfigureDatabaseLayout.wrappingBorderLayout());
+			filters.add(ranking, BorderLayout.NORTH);
+			filters.add(guide, BorderLayout.CENTER);
+			filters.add(settings, BorderLayout.SOUTH);
+
+			note = wrappedNote(directory.toAbsolutePath() +
+				"\nYou choose which proposed names to apply in the review.");
+			JPanel database = new JPanel(new BorderLayout(0, 4));
+			database.setBorder(BorderFactory.createEmptyBorder(8, 0, 0, 0));
+			JLabel databaseLabel = new JLabel("Database:");
+			databaseLabel.setLabelFor(note);
+			database.add(databaseLabel, BorderLayout.NORTH);
+			database.add(note, BorderLayout.CENTER);
+			JPanel content = new JPanel(ConfigureDatabaseLayout.wrappingBorderLayout());
+			content.add(filters, BorderLayout.NORTH);
+			content.add(database, BorderLayout.SOUTH);
+			add(content, BorderLayout.NORTH);
+		}
+
+		private static JPanel optionGrid(int labelWidth) {
+			GridBagLayout layout = new GridBagLayout();
+			layout.columnWidths = new int[] { labelWidth, 0 };
+			return new JPanel(layout);
+		}
+
+		private static JTextArea wrappedNote(String text) {
+			JTextArea area = new JTextArea(text);
+			area.setEditable(false);
+			area.setOpaque(false);
+			area.setLineWrap(true);
+			area.setWrapStyleWord(true);
+			return area;
+		}
+
+		private static void addOption(JPanel filters, int row, String text, JComponent control) {
+			GridBagConstraints constraints = new GridBagConstraints();
+			constraints.gridx = 0;
+			constraints.gridy = row;
+			constraints.anchor = GridBagConstraints.LINE_START;
+			constraints.insets = new Insets(0, 0, 6, 12);
+			JLabel label = new JLabel(text);
+			label.setLabelFor(control);
+			filters.add(label, constraints);
+
+			constraints.gridx = 1;
+			constraints.weightx = 1;
+			constraints.fill = GridBagConstraints.HORIZONTAL;
+			constraints.insets = new Insets(0, 0, 6, 0);
+			filters.add(control, constraints);
+		}
 	}
 
 	EmbeddingDatabaseConfig getSavedConfig() {
@@ -1562,40 +1655,60 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 	List<SourceMatchRename> chooseSourceMatchRenames(List<SourceMatchRename> renames,
 			SourceMatchRenameSummary summary, SourceMatchNameOptions options) {
 		SourceMatchRenameTableModel model = new SourceMatchRenameTableModel(renames);
-		JTable table = new JTable(model);
+		JTable table = new JTable(model) {
+			@Override
+			public String getToolTipText(java.awt.event.MouseEvent event) {
+				int row = rowAtPoint(event.getPoint());
+				int column = columnAtPoint(event.getPoint());
+				if (row >= 0 && column >= 0 &&
+					convertColumnIndexToModel(column) == SourceMatchRenameTableModel.AFFECTED_THUNKS) {
+					return model.affectedThunksTooltip(convertRowIndexToModel(row));
+				}
+				return super.getToolTipText(event);
+			}
+		};
 		table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
 		table.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
-		table.getColumnModel().getColumn(0).setPreferredWidth(54);
-		table.getColumnModel().getColumn(1).setPreferredWidth(180);
-		table.getColumnModel().getColumn(2).setPreferredWidth(220);
-		table.getColumnModel().getColumn(3).setPreferredWidth(86);
-		table.getColumnModel().getColumn(4).setPreferredWidth(82);
-		table.getColumnModel().getColumn(5).setPreferredWidth(220);
-		table.getColumnModel().getColumn(6).setPreferredWidth(240);
-		table.getColumnModel().getColumn(7).setPreferredWidth(360);
+		int[] widths = { 54, 112, 164, 190, 235, 84, 78, 84, 120, 180, 160, 280 };
+		for (int column = 0; column < widths.length; column++) {
+			table.getColumnModel().getColumn(column).setPreferredWidth(widths[column]);
+		}
 
 		JTextPane currentBody = renameReviewTextPane();
 		JTextPane sourceBody = renameReviewTextPane();
+		JLabel runnerUp = new JLabel();
 		table.getSelectionModel().addListSelectionListener(event -> {
 			if (!event.getValueIsAdjusting()) {
 				int row = table.getSelectedRow();
 				if (row >= 0) {
-					renderRenameReviewBodies(model.renameAt(row), currentBody, sourceBody);
+					SourceMatchRename rename = model.renameAt(row);
+					renderRenameReviewBodies(rename, currentBody, sourceBody);
+					var alternative = rename.runnerUp();
+					String detail = alternative == null ? "" : String.format(Locale.ROOT,
+						"Runner-up  %.6f  %s  %s", alternative.similarity(),
+						alternative.function().functionName(),
+						StoredMatchNameService.storedMatchLocation(alternative.function()));
+					runnerUp.setText(detail);
+					runnerUp.setToolTipText(detail.isEmpty() ? null : detail);
+					runnerUp.setVisible(!detail.isEmpty());
 				}
 			}
 		});
+		runnerUp.setVisible(false);
 		if (!renames.isEmpty()) {
 			table.setRowSelectionInterval(0, 0);
-			renderRenameReviewBodies(renames.get(0), currentBody, sourceBody);
 		}
 
-		JButton selectAll = new JButton("Select All");
-		selectAll.addActionListener(event -> model.setAllSelected(true));
-		JButton clearAll = new JButton("Clear All");
-		clearAll.addActionListener(event -> model.setAllSelected(false));
+		JButton clearAll = new JButton("Clear all");
+		clearAll.addActionListener(event -> clearReviewedRenames(table, model));
+		JLabel selectionCount = new JLabel();
 		JPanel actions = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 6, 0));
-		actions.add(selectAll);
 		actions.add(clearAll);
+		actions.add(selectionCount);
+		JLabel selectionWarning = new JLabel();
+		JPanel reviewControls = new JPanel(new BorderLayout(0, 4));
+		reviewControls.add(actions, BorderLayout.NORTH);
+		reviewControls.add(selectionWarning, BorderLayout.SOUTH);
 
 		JTextArea summaryText = new JTextArea(sourceMatchRenameSummaryText(renames.size(),
 			summary, options));
@@ -1606,9 +1719,11 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 
 		JScrollPane tableScroll = new JScrollPane(table);
 		tableScroll.setPreferredSize(new Dimension(1120, 240));
-			JSplitPane bodySplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
-				labeledScrollPane("Current pseudo-C", currentBody),
-				labeledScrollPane("Stored match", sourceBody));
+		JPanel storedPreview = new JPanel(new BorderLayout());
+		storedPreview.add(labeledScrollPane("Stored match", sourceBody), BorderLayout.CENTER);
+		storedPreview.add(runnerUp, BorderLayout.SOUTH);
+		JSplitPane bodySplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
+			labeledScrollPane("Current pseudo-C", currentBody), storedPreview);
 		bodySplit.setResizeWeight(0.5);
 		bodySplit.setPreferredSize(new Dimension(1120, 360));
 		JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableScroll, bodySplit);
@@ -1616,7 +1731,7 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 
 		JPanel top = new JPanel(new BorderLayout(6, 6));
 		top.add(summaryText, BorderLayout.CENTER);
-		top.add(actions, BorderLayout.SOUTH);
+		top.add(reviewControls, BorderLayout.SOUTH);
 
 		JPanel panel = new JPanel(new BorderLayout(8, 8));
 		panel.setBorder(BorderFactory.createEmptyBorder(12, 12, 8, 12));
@@ -1626,15 +1741,36 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 
 		boolean[] accepted = new boolean[1];
 		JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(tool.getToolFrame()),
-			"Confirm Stored Match Renames", java.awt.Dialog.ModalityType.APPLICATION_MODAL);
-		JButton okButton = new JButton("Apply Selected");
+			"Review Stored Match Names", java.awt.Dialog.ModalityType.APPLICATION_MODAL);
+		JButton okButton = new JButton("Apply selected names");
 		JButton cancelButton = new JButton("Cancel");
+		Runnable updateSelection = () -> {
+			int selected = model.selectedCount();
+			selectionCount.setText(selected + " of " + renames.size() + " selected");
+			String warning = model.selectionWarning();
+			selectionWarning.setText(warning);
+			selectionWarning.setVisible(!warning.isEmpty());
+			okButton.setEnabled(selected > 0);
+			clearAll.setEnabled(selected > 0);
+		};
+		model.addTableModelListener(event -> updateSelection.run());
+		updateSelection.run();
 		okButton.addActionListener(event -> {
+			if (table.isEditing() && !table.getCellEditor().stopCellEditing()) {
+				return;
+			}
+			if (model.selectedRenames().isEmpty()) {
+				return;
+			}
 			accepted[0] = true;
 			dialog.dispose();
 		});
-		cancelButton.addActionListener(event -> dialog.dispose());
-		dialog.getRootPane().setDefaultButton(okButton);
+		cancelButton.addActionListener(event -> {
+			cancelReviewEditor(table);
+			dialog.dispose();
+		});
+		dialog.getRootPane().setDefaultButton(cancelButton);
+		dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
 
 		JPanel buttons = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 8, 0));
 		buttons.setBorder(BorderFactory.createEmptyBorder(0, 12, 12, 12));
@@ -1645,25 +1781,76 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 		content.add(panel, BorderLayout.CENTER);
 		content.add(buttons, BorderLayout.SOUTH);
 		dialog.setContentPane(content);
+		registerReviewCancellation(dialog.getRootPane(), table, cancelButton);
 		dialog.setMinimumSize(new Dimension(960, 640));
 		dialog.setPreferredSize(new Dimension(1220, 790));
 		dialog.pack();
 		dialog.setLocationRelativeTo(tool.getToolFrame());
-		dialog.setVisible(true);
+		storedMatchReviewDialog = dialog;
+		try {
+			dialog.setVisible(true);
+		}
+		finally {
+			storedMatchReviewDialog = null;
+		}
 		return accepted[0] ? model.selectedRenames() : null;
 	}
 
-		private String sourceMatchRenameSummaryText(int renameCount, SourceMatchRenameSummary summary,
+	static void clearReviewedRenames(JTable table, SourceMatchRenameTableModel model) {
+		cancelReviewEditor(table);
+		model.clearSelection();
+	}
+
+	private static void cancelReviewEditor(JTable table) {
+		if (table.isEditing()) {
+			table.getCellEditor().cancelCellEditing();
+		}
+	}
+
+	static void registerReviewCancellation(JRootPane root, JTable table, JButton cancelButton) {
+		KeyStroke escape = KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0);
+		String actionKey = "cancelStoredMatchReview";
+		Action cancel = new AbstractAction() {
+			@Override
+			public void actionPerformed(ActionEvent event) {
+				cancelReviewEditor(table);
+				cancelButton.doClick(0);
+			}
+		};
+		root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(escape, actionKey);
+		root.getActionMap().put(actionKey, cancel);
+		// Ghidra checks the focus owner's action maps before Swing checks the root pane.
+		bindFocusedReviewCancellation(root.getContentPane(), escape, actionKey, cancel);
+	}
+
+	private static void bindFocusedReviewCancellation(Component component, KeyStroke escape,
+			String actionKey, Action cancel) {
+		if (component instanceof JComponent swing) {
+			swing.getInputMap(JComponent.WHEN_FOCUSED).put(escape, actionKey);
+			swing.getActionMap().put(actionKey, cancel);
+		}
+		if (component instanceof JTable table &&
+			table.getDefaultEditor(Boolean.class) instanceof DefaultCellEditor editor) {
+			bindFocusedReviewCancellation(editor.getComponent(), escape, actionKey, cancel);
+		}
+		if (component instanceof Container container) {
+			for (Component child : container.getComponents()) {
+				bindFocusedReviewCancellation(child, escape, actionKey, cancel);
+			}
+		}
+	}
+
+	private String sourceMatchRenameSummaryText(int renameCount, SourceMatchRenameSummary summary,
 				SourceMatchNameOptions options) {
 			return "Review " + renameCount + " proposed stored-match renames. " +
-				"Uncheck any row that should not be applied.\n" +
+				"Check each name you want to apply.\n" +
 				"Scanned: " + summary.scannedFunctions() +
 				"   Existing names skipped: " + summary.skippedExistingNames() +
 				"   Binary-token skipped: " + summary.skippedBinaryTokens() +
 				"   No allowed match: " + summary.skippedNoAllowedMatch() + "\n" +
 				"Filters: min binary tokens " + options.minBinaryTokens() +
 				", min match tokens " + options.minSourceTokens() +
-				", min similarity " + String.format(Locale.ROOT, "%.3f", options.minSimilarity()) +
+				", min margin " + String.format(Locale.ROOT, "%.3f", options.minMargin()) +
 				", match filter " +
 				(options.sourceTextFilter().isBlank() ? "(none)" : options.sourceTextFilter()) +
 				", candidate sources " + options.sourceMode() +
@@ -1737,19 +1924,6 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 		return result == JOptionPane.YES_OPTION;
 	}
 
-	static boolean hasDefaultFunctionName(Function function) {
-		Symbol symbol = function.getSymbol();
-		return symbol == null || symbol.getSource() == SourceType.DEFAULT;
-	}
-
-	private static boolean sameCurrentFunction(BsimLikeFunction queryFunction,
-			BsimLikeFunction storedFunction) {
-		return storedFunction != null &&
-			storedFunction.origin() == FunctionOrigin.GHIDRA_PSEUDO_C &&
-			queryFunction.executableMd5().equals(storedFunction.executableMd5()) &&
-			queryFunction.address() == storedFunction.address();
-	}
-
 	static LinkedHashMap<String, StoredFunctionSearchSpec> searchWindowSpecs(Program program) {
 		LinkedHashMap<String, StoredFunctionSearchSpec> specs = new LinkedHashMap<>();
 		specs.put("All records", StoredFunctionSearchSpec.allRecords());
@@ -1763,30 +1937,38 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 		return specs;
 	}
 
-		private static final class SourceMatchRenameTableModel extends DefaultTableModel {
-			private static final Object[] COLUMNS = {
-				"Apply", "Current Name", "New Name", "Similarity", "Mutual Top",
-				"Match Origin", "Match Function", "Match Container", "Match Location"
-			};
+	static final class SourceMatchRenameTableModel extends DefaultTableModel {
+		private static final int AFFECTED_THUNKS = 4;
+		private static final Object[] COLUMNS = {
+			"Apply", "Address", "Current Name", "New Name", "Affected Thunks", "Similarity",
+			"Margin", "Mutual Top",
+			"Match Origin", "Match Function", "Match Container", "Match Location"
+		};
 
 		private final List<SourceMatchRename> renames;
+		private final BitSet checked = new BitSet();
+		private String selectionWarning = "";
 
-		private SourceMatchRenameTableModel(List<SourceMatchRename> renames) {
+		SourceMatchRenameTableModel(List<SourceMatchRename> renames) {
 			super(COLUMNS, 0);
 			this.renames = List.copyOf(renames);
 			for (SourceMatchRename rename : renames) {
 				BsimLikeFunction source = rename.sourceMatch();
 				addRow(new Object[] {
-					Boolean.TRUE,
-					rename.function().getName(),
-						rename.newName(),
-						String.format(Locale.ROOT, "%.6f", rename.similarity()),
-						rename.mutualStatus().label(),
-						source.origin().displayName(),
-						source.functionName(),
-						StoredMatchNameService.storedMatchContainer(source),
-						StoredMatchNameService.storedMatchLocation(source)
-					});
+					Boolean.FALSE,
+					rename.reviewedTarget().address().toString(),
+					rename.reviewedTarget().oldName(),
+					rename.newName(),
+					String.join(", ", affectedThunkNames(rename)),
+					String.format(Locale.ROOT, "%.6f", rename.similarity()),
+					rename.runnerUp() == null ? "" : String.format(Locale.ROOT, "%.6f",
+						rename.similarity() - rename.runnerUp().similarity()),
+					rename.mutualStatus().label(),
+					source.origin().displayName(),
+					source.functionName(),
+					StoredMatchNameService.storedMatchContainer(source),
+					StoredMatchNameService.storedMatchLocation(source)
+				});
 			}
 		}
 
@@ -1804,109 +1986,76 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 			return renames.get(row);
 		}
 
-		private void setAllSelected(boolean selected) {
-			for (int row = 0; row < getRowCount(); row++) {
-				setValueAt(selected, row, 0);
+		private static List<String> affectedThunkNames(SourceMatchRename rename) {
+			return rename.reviewedTarget().affectedThunks().stream()
+					.map(thunk -> thunk.name() + " (" + thunk.address() + ")")
+					.toList();
+		}
+
+		String affectedThunksTooltip(int row) {
+			List<String> names = affectedThunkNames(renameAt(row));
+			if (names.isEmpty()) {
+				return null;
+			}
+			return "<html>" + names.stream().map(ghidra.util.HTMLUtilities::escapeHTML)
+					.collect(java.util.stream.Collectors.joining("<br>")) + "</html>";
+		}
+
+		@Override
+		public Object getValueAt(int row, int column) {
+			return column == 0 ? checked.get(row) : super.getValueAt(row, column);
+		}
+
+		@Override
+		public void setValueAt(Object value, int row, int column) {
+			if (column == 0) {
+				boolean selected = Boolean.TRUE.equals(value);
+				selectionWarning = selected ? conflictingSelection(renameAt(row).reviewedTarget()) : "";
+				if (selectionWarning.isEmpty()) {
+					checked.set(row, selected);
+				}
+				fireTableCellUpdated(row, column);
+			}
+			else {
+				super.setValueAt(value, row, column);
 			}
 		}
 
-		private List<SourceMatchRename> selectedRenames() {
-			List<SourceMatchRename> selected = new ArrayList<>();
-			for (int row = 0; row < getRowCount(); row++) {
-				if (Boolean.TRUE.equals(getValueAt(row, 0))) {
-					selected.add(renames.get(row));
+		private String conflictingSelection(SourceMatchRename.ReviewedTarget requested) {
+			for (int row = checked.nextSetBit(0); row >= 0; row = checked.nextSetBit(row + 1)) {
+				var selected = renameAt(row).reviewedTarget();
+				if (follows(requested, selected) || follows(selected, requested)) {
+					return "Uncheck " + selected.address() + " before checking " +
+						requested.address() + ". The default thunk follows its target.";
 				}
 			}
-			return selected;
+			return "";
 		}
-	}
 
-	List<SourceMatchRename> buildSourceMatchRenames(Program program,
-			List<Function> queryFunctions, BsimLikeResponse response,
-			StoredFunctionSearchScope currentProgramScope, StoredFunctionTopMatchResolver resolver,
-			SourceMatchNameOptions options, TaskMonitor monitor)
-			throws IOException, CancelledException {
-		Map<String, StoredFunctionPreview> reverseCache = new HashMap<>();
-		Set<String> plannedNames = new HashSet<>();
-		List<SourceMatchRename> renames = new ArrayList<>();
-		List<BsimLikeSimilarityResult> results = response.result();
-		monitor.initialize(results.size());
-		ProgressEstimate eta = ProgressEstimate.start(results.size());
-		for (int i = 0; i < results.size(); i++) {
-			monitor.checkCancelled();
-			Function function = queryFunctions.get(i);
-			BsimLikeSimilarityResult result = results.get(i);
-			eta.setMessage(monitor, "Selecting name for " + function.getName());
-			SourceMatchRename rename = bestRenameForFunction(program, function, result,
-				currentProgramScope, resolver, reverseCache, plannedNames, options);
-			if (rename != null) {
-				renames.add(rename);
-			}
-			eta.increment(monitor);
+		private static boolean follows(SourceMatchRename.ReviewedTarget thunk,
+				SourceMatchRename.ReviewedTarget target) {
+			return target.affectedThunks().stream().anyMatch(item -> item.symbolId() == thunk.symbolId());
 		}
-		return renames;
-	}
 
-	private SourceMatchRename bestRenameForFunction(Program program, Function function,
-			BsimLikeSimilarityResult result, StoredFunctionSearchScope currentProgramScope,
-			StoredFunctionTopMatchResolver resolver,
-			Map<String, StoredFunctionPreview> reverseCache, Set<String> plannedNames,
-			SourceMatchNameOptions options) throws IOException {
-		for (BsimLikeSimilarityNote note : result.notes()) {
-			if (note.similarity() < options.minSimilarity()) {
-				break;
-			}
-			BsimLikeFunction source = note.function();
-			if (!source.canProvideName()) {
-				continue;
-			}
-			if (FunctionCodeMetrics.tokenCount(source) < options.minSourceTokens()) {
-				continue;
-			}
-				if (!StoredMatchNameService.storedMatchTextMatches(source, options.sourceTextFilter())) {
-					continue;
-				}
-			StoredFunctionReciprocity.Status mutualStatus =
-				mutualStatusForBatchRename(result.base(), source, currentProgramScope, resolver,
-					reverseCache);
-			if (!options.mutualFilter().matches(mutualStatus)) {
-				continue;
-			}
-			String newName = SourceMatchNameUtilities.uniqueNameForFunction(program, function,
-				source.functionName(), plannedNames);
-			return new SourceMatchRename(function, result.base(), source, note.similarity(),
-				mutualStatus, newName);
+		String selectionWarning() {
+			return selectionWarning;
 		}
-		return null;
-	}
 
-	private StoredFunctionReciprocity.Status mutualStatusForBatchRename(BsimLikeFunction queryFunction,
-			BsimLikeFunction source, StoredFunctionSearchScope currentProgramScope,
-			StoredFunctionTopMatchResolver resolver, Map<String, StoredFunctionPreview> reverseCache)
-			throws IOException {
-		if (resolver == null) {
-			return StoredFunctionReciprocity.Status.UNKNOWN;
+		int selectedCount() {
+			return checked.cardinality();
 		}
-		StoredFunctionPreview reverse;
-		try {
-			reverse = reverseCache.computeIfAbsent(source.stableId(), key -> {
-				try {
-					return resolver.resolve(source, currentProgramScope);
-				}
-				catch (IOException e) {
-					throw new UncheckedIOException(e);
-				}
-			});
+
+		void clearSelection() {
+			if (!checked.isEmpty()) {
+				checked.clear();
+				selectionWarning = "";
+				fireTableRowsUpdated(0, getRowCount() - 1);
+			}
 		}
-		catch (UncheckedIOException e) {
-			throw e.getCause();
+
+		List<SourceMatchRename> selectedRenames() {
+			return checked.stream().mapToObj(renames::get).toList();
 		}
-		if (!reverse.hasTopMatch()) {
-			return StoredFunctionReciprocity.Status.NOT_MUTUAL;
-		}
-		return sameCurrentFunction(queryFunction, reverse.topMatch()) ?
-			StoredFunctionReciprocity.Status.MUTUAL :
-			StoredFunctionReciprocity.Status.NOT_MUTUAL;
 	}
 
 	RenameApplyResult applyRenames(Program program, List<SourceMatchRename> renames,
@@ -1961,43 +2110,4 @@ public abstract class EmbeddingBSimPlugin extends ProgramPlugin {
 		}
 	}
 
-	UndoApplyResult undoRenames(Program program, SourceMatchUndoBatch batch,
-			TaskMonitor monitor) throws CancelledException {
-		int transaction = program.startTransaction("Undo Embedding Stored Match Names");
-		boolean commit = false;
-		int restored = 0;
-		int skippedChanged = 0;
-		int failed = 0;
-		try {
-			monitor.initialize(batch.undoRecords().size());
-			ProgressEstimate eta = ProgressEstimate.start(batch.undoRecords().size());
-			for (SourceMatchUndo undo : batch.undoRecords()) {
-				monitor.checkCancelled();
-				eta.setMessage(monitor, "Restoring " + undo.appliedName());
-				Function function = undo.function();
-				try {
-					if (!function.getName().equals(undo.appliedName())) {
-						skippedChanged++;
-						eta.increment(monitor);
-						continue;
-					}
-					SourceType sourceType =
-						undo.oldSourceType() == null ? SourceType.DEFAULT : undo.oldSourceType();
-					function.setName(undo.oldName(), sourceType);
-					program.getListing().setComment(function.getEntryPoint(), CommentType.PLATE,
-						undo.oldPlateComment());
-					restored++;
-				}
-				catch (DuplicateNameException | InvalidInputException | RuntimeException e) {
-					failed++;
-				}
-				eta.increment(monitor);
-			}
-			commit = true;
-			return new UndoApplyResult(restored, skippedChanged, failed);
-		}
-		finally {
-			program.endTransaction(transaction, commit);
-		}
-	}
 }

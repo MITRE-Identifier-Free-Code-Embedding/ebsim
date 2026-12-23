@@ -34,8 +34,10 @@ final class UndoSourceMatchNamesTask extends Task {
 	@Override
 	public void run(TaskMonitor monitor) throws CancelledException {
 		try {
-			UndoApplyResult result =
-				plugin.undoRenames(confirmed.program(), confirmed.batch(), monitor);
+			UndoApplyResult result = StoredMatchWriteTask.run(plugin.getTool().getToolFrame(),
+				"Undoing Stored Match Names", monitor,
+				writeMonitor -> new StoredMatchNameService().undoReviewedRenames(confirmed.program(),
+					confirmed.batch(), writeMonitor));
 			if (plugin.lastSourceMatchUndo == confirmed.batch()) {
 				plugin.lastSourceMatchUndo = null;
 			}

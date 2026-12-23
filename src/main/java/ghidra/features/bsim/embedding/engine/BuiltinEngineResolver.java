@@ -174,6 +174,13 @@ public final class BuiltinEngineResolver {
 		}
 	}
 
+	/** A running engine could not be verified. */
+	public static final class FingerprintCheckException extends IOException {
+		private FingerprintCheckException(String message) {
+			super(message);
+		}
+	}
+
 	private static BuiltinEngine engine() throws IOException {
 		try {
 			Supplier<BuiltinEngine> override = factory;
@@ -189,9 +196,10 @@ public final class BuiltinEngineResolver {
 		var provider = ModelServerEmbeddingProvider.forBuiltin(address, endpoint, manifest.dimension());
 		var result = FingerprintChecker.checkCached(provider, manifest, null);
 		if (requirePublished && result.verdict() != Verdict.PUBLISHED) {
-			throw new IOException(BuiltinEngine.withLauncherLog(
-				"The built-in engine did not pass the model fingerprint check: " +
-					provider.redact(result.detail()), endpoint.runDir()));
+			String detail = provider.redact(result.detail());
+			String message = result.verdict() == Verdict.CHECK_FAILED ? detail :
+				"The built-in engine did not pass the model fingerprint check: " + detail;
+			throw new FingerprintCheckException(BuiltinEngine.withLauncherLog(message, endpoint.runDir()));
 		}
 		return result;
 	}

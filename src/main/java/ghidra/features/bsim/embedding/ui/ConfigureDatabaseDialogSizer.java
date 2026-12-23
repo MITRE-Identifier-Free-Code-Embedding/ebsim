@@ -25,6 +25,7 @@ public final class ConfigureDatabaseDialogSizer implements AutoCloseable {
 
 	private final Host host;
 	private final JPanel content;
+	private final Dimension baseMinimum;
 	private final List<Runnable> detach = new ArrayList<>();
 	private boolean closed;
 	private boolean queued;
@@ -33,6 +34,11 @@ public final class ConfigureDatabaseDialogSizer implements AutoCloseable {
 
 	/** Install after pack, before display, so native decoration metrics are available. */
 	public static ConfigureDatabaseDialogSizer install(JDialog dialog, JPanel content) {
+		return install(dialog, content, ConfigureDatabaseLayout.minimumDialogSize());
+	}
+
+	public static ConfigureDatabaseDialogSizer install(JDialog dialog, JPanel content,
+			Dimension baseMinimum) {
 		requireEdt();
 		if (!dialog.isDisplayable() || dialog.getContentPane() != content) {
 			throw new IllegalArgumentException("Install on packed dialog content");
@@ -49,21 +55,27 @@ public final class ConfigureDatabaseDialogSizer implements AutoCloseable {
 			}
 			public void size(Dimension value) { dialog.setSize(value); }
 			public void minimum(Dimension value) { dialog.setMinimumSize(value); }
-		}, content);
+		}, content, baseMinimum);
 	}
 
 	static ConfigureDatabaseDialogSizer install(Host host, JPanel content) {
+		return install(host, content, ConfigureDatabaseLayout.minimumDialogSize());
+	}
+
+	private static ConfigureDatabaseDialogSizer install(Host host, JPanel content,
+			Dimension baseMinimum) {
 		requireEdt();
-		ConfigureDatabaseDialogSizer sizer = new ConfigureDatabaseDialogSizer(host, content);
+		var sizer = new ConfigureDatabaseDialogSizer(host, content, baseMinimum);
 		// Size synchronously before the modal window's first display.
 		sizer.dirty = true;
 		sizer.update();
 		return sizer;
 	}
 
-	private ConfigureDatabaseDialogSizer(Host host, JPanel content) {
+	private ConfigureDatabaseDialogSizer(Host host, JPanel content, Dimension baseMinimum) {
 		this.host = host;
 		this.content = content;
+		this.baseMinimum = new Dimension(baseMinimum);
 		ComponentAdapter resized = new ComponentAdapter() {
 			@Override public void componentResized(ComponentEvent e) { invalidateSize(); }
 		};
@@ -141,14 +153,14 @@ public final class ConfigureDatabaseDialogSizer implements AutoCloseable {
 		try {
 			Dimension current = host.size();
 			Dimension trim = host.nonContent();
-			int width = Math.max(1, current.width - trim.width);
-			int height = Math.max(480,
+			int width = Math.max(1, Math.max(baseMinimum.width, current.width) - trim.width);
+			int height = Math.max(baseMinimum.height,
 				ConfigureDatabaseLayout.requiredContentHeight(content, width) + trim.height);
-			Dimension minimum = new Dimension(660, height);
+			Dimension minimum = new Dimension(baseMinimum.width, height);
 			if (!minimum.equals(host.minimum())) {
 				host.minimum(minimum);
 			}
-			Dimension desired = new Dimension(current.width, Math.max(current.height, height));
+			Dimension desired = new Dimension(Math.max(current.width, baseMinimum.width), Math.max(current.height, height));
 			if (!desired.equals(host.size())) {
 				host.size(desired);
 			}

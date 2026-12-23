@@ -18,6 +18,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.function.BooleanSupplier;
 
 import com.google.gson.*;
 
@@ -91,7 +92,8 @@ public final class StoredMatchNameService {
 			// Checks the server for this plan's report; read-only.
 			check = Optional.of(IdentityGuard.checkForSearchReadOnly(config, provider, monitor));
 			BsimLikeResponse response =
-				store.query(payloads, provider, DEFAULT_MAX_MATCHES, candidateSpec, monitor);
+				queryRenameCandidates(store, payloads, provider, DEFAULT_MAX_MATCHES, candidateSpec,
+					options, monitor);
 			try (StoredFunctionTopMatchResolver resolver =
 				options.mutualFilter() == MutualTopFilter.ALL ? null :
 					store.createTopMatchResolver(monitor)) {
@@ -105,96 +107,168 @@ public final class StoredMatchNameService {
 		return new IdentityGuard.Searched<>(new SourceMatchPlan(renames, summary), check);
 	}
 
+	public BsimLikeResponse queryRenameCandidates(LocalEmbeddingBsimStore store,
+			List<BsimLikeFunction> payloads, EmbeddingProvider provider, int legacyMaxMatches,
+			StoredFunctionSearchSpec spec, SourceMatchNameOptions options, TaskMonitor monitor)
+			throws IOException, CancelledException {
+		return options.minMargin() == null
+			? store.query(payloads, provider, legacyMaxMatches, spec, monitor)
+			: store.queryExactNameSources(payloads, provider, spec, monitor);
+	}
+
 	public RenameApplyResult applyRenames(Program program, List<SourceMatchRename> renames,
 			TaskMonitor monitor) throws CancelledException {
-		int transaction = program.startTransaction("Apply Embedding Stored Match Names");
-		boolean commit = false;
+		return applyRenames(program, renames, monitor, () -> true);
+	}
+
+	public RenameApplyResult applyRenames(Program program, List<SourceMatchRename> renames,
+			TaskMonitor monitor, BooleanSupplier reviewCurrent) throws CancelledException {
+		checkReviewCurrent(reviewCurrent, monitor);
+		return StoredMatchTransactions.headless(program, "Apply Embedding Stored Match Names", () ->
+			applyInTransaction(program, renames, monitor, reviewCurrent));
+	}
+
+	public RenameApplyResult applyReviewedRenames(Program program, List<SourceMatchRename> renames,
+			TaskMonitor monitor, BooleanSupplier reviewCurrent) throws CancelledException {
+		checkReviewCurrent(reviewCurrent, monitor);
+		return StoredMatchTransactions.interactive(program, "Apply Embedding Stored Match Names",
+			monitor, active -> applyInTransaction(program, renames, active, reviewCurrent));
+	}
+
+	private RenameApplyResult applyInTransaction(Program program, List<SourceMatchRename> renames,
+			TaskMonitor monitor, BooleanSupplier reviewCurrent) throws CancelledException {
 		int renamed = 0;
 		int unchanged = 0;
 		int failed = 0;
+		int stale = 0;
 		List<SourceMatchUndo> undoRecords = new ArrayList<>();
-		try {
-			monitor.initialize(renames.size());
-			ProgressEstimate eta = ProgressEstimate.start(renames.size());
-			for (SourceMatchRename rename : renames) {
-				monitor.checkCancelled();
-				eta.setMessage(monitor, "Renaming " + rename.function().getName());
-				Function function = rename.function();
-				String oldName = function.getName();
-				if (oldName.equals(rename.newName())) {
-					unchanged++;
-					eta.increment(monitor);
-					continue;
-				}
-				try {
-					Symbol symbol = function.getSymbol();
-					SourceType oldSourceType =
-						symbol == null ? SourceType.DEFAULT : symbol.getSource();
-					String oldPlateComment =
-						program.getListing().getComment(CommentType.PLATE,
-							function.getEntryPoint());
-					function.setName(rename.newName(), SourceType.USER_DEFINED);
-					String appliedPlateComment =
-						sourceMatchRenamePlateComment(oldName, rename.newName(),
-							rename.sourceMatch(), rename.similarity(), rename.mutualStatus(),
-							oldPlateComment);
-					program.getListing().setComment(function.getEntryPoint(), CommentType.PLATE,
-						appliedPlateComment);
-					undoRecords.add(new SourceMatchUndo(function, oldName, oldSourceType,
-						oldPlateComment, rename.newName(), appliedPlateComment));
-					renamed++;
-				}
-				catch (DuplicateNameException | InvalidInputException e) {
-					failed++;
-				}
+		monitor.initialize(renames.size());
+		ProgressEstimate eta = ProgressEstimate.start(renames.size());
+		for (SourceMatchRename rename : renames) {
+			checkReviewCurrent(reviewCurrent, monitor);
+			SourceMatchRename.ReviewedTarget target = rename.reviewedTarget();
+			Function function = target == null ? rename.function() : target.resolve(program);
+			if (function == null || (target != null && SourceMatchNameUtilities
+				.existingNameBelongsToOtherFunction(program, function, rename.newName(),
+					function.getParentNamespace()))) {
+				stale++;
 				eta.increment(monitor);
+				continue;
 			}
-			commit = true;
-			return new RenameApplyResult(renamed, unchanged, failed, undoRecords);
+			String oldName = function.getName();
+			eta.setMessage(monitor, "Renaming " + oldName);
+			if (oldName.equals(rename.newName())) {
+				unchanged++;
+				eta.increment(monitor);
+				continue;
+			}
+			try {
+				Symbol symbol = function.getSymbol();
+				SourceType oldSourceType =
+					symbol == null ? SourceType.DEFAULT : symbol.getSource();
+				String oldPlateComment =
+					program.getListing().getComment(CommentType.PLATE,
+						function.getEntryPoint());
+				function.setName(rename.newName(), SourceType.USER_DEFINED);
+				String appliedPlateComment =
+					sourceMatchRenamePlateComment(oldName, rename.newName(),
+						rename.sourceMatch(), rename.similarity(), rename.mutualStatus(),
+						oldPlateComment);
+				program.getListing().setComment(function.getEntryPoint(), CommentType.PLATE,
+					appliedPlateComment);
+				undoRecords.add(new SourceMatchUndo(function, oldName, oldSourceType,
+					oldPlateComment, rename.newName(), appliedPlateComment));
+				renamed++;
+			}
+			catch (DuplicateNameException | InvalidInputException e) {
+				failed++;
+			}
+			eta.increment(monitor);
 		}
-		finally {
-			program.endTransaction(transaction, commit);
+		checkReviewCurrent(reviewCurrent, monitor);
+		return new RenameApplyResult(renamed, unchanged, failed, stale, undoRecords);
+	}
+
+	private static void checkReviewCurrent(BooleanSupplier reviewCurrent, TaskMonitor monitor)
+			throws CancelledException {
+		monitor.checkCancelled();
+		if (!reviewCurrent.getAsBoolean()) {
+			throw new CancelledException();
 		}
 	}
 
 	public UndoApplyResult undoRenames(Program program, SourceMatchUndoBatch batch,
 			TaskMonitor monitor) throws CancelledException {
-		int transaction = program.startTransaction("Undo Embedding Stored Match Names");
-		boolean commit = false;
+		monitor.checkCancelled();
+		return StoredMatchTransactions.headless(program, "Undo Embedding Stored Match Names", () ->
+			undoInTransaction(program, batch, monitor));
+	}
+
+	public UndoApplyResult undoReviewedRenames(Program program, SourceMatchUndoBatch batch,
+			TaskMonitor monitor) throws CancelledException {
+		monitor.checkCancelled();
+		return StoredMatchTransactions.interactive(program, "Undo Embedding Stored Match Names",
+			monitor, active -> undoInTransaction(program, batch, active));
+	}
+
+	private UndoApplyResult undoInTransaction(Program program, SourceMatchUndoBatch batch,
+			TaskMonitor monitor) throws CancelledException {
 		int restored = 0;
 		int skippedChanged = 0;
 		int failed = 0;
-		try {
-			monitor.initialize(batch.undoRecords().size());
-			ProgressEstimate eta = ProgressEstimate.start(batch.undoRecords().size());
-			for (SourceMatchUndo undo : batch.undoRecords()) {
-				monitor.checkCancelled();
-				eta.setMessage(monitor, "Restoring " + undo.appliedName());
-				Function function = undo.function();
-				try {
-					if (!function.getName().equals(undo.appliedName())) {
-						skippedChanged++;
-						eta.increment(monitor);
-						continue;
-					}
-					SourceType sourceType =
-						undo.oldSourceType() == null ? SourceType.DEFAULT : undo.oldSourceType();
-					function.setName(undo.oldName(), sourceType);
-					program.getListing().setComment(function.getEntryPoint(), CommentType.PLATE,
-						undo.oldPlateComment());
-					restored++;
+		monitor.initialize(batch.undoRecords().size());
+		ProgressEstimate eta = ProgressEstimate.start(batch.undoRecords().size());
+		for (SourceMatchUndo undo : batch.undoRecords()) {
+			monitor.checkCancelled();
+			eta.setMessage(monitor, "Restoring " + undo.appliedName());
+			Function function = undo.function();
+			try {
+				if (!function.getName().equals(undo.appliedName())) {
+					skippedChanged++;
+					eta.increment(monitor);
+					continue;
 				}
-				catch (DuplicateNameException | InvalidInputException | RuntimeException e) {
-					failed++;
+				SourceType sourceType =
+					undo.oldSourceType() == null ? SourceType.DEFAULT : undo.oldSourceType();
+				function.setName(sourceType == SourceType.DEFAULT ? null : undo.oldName(), sourceType);
+				Address entry = function.getEntryPoint();
+				String currentComment = program.getListing().getComment(CommentType.PLATE, entry);
+				String restoredComment = commentWithoutProvenance(undo, currentComment);
+				if (!Objects.equals(currentComment, restoredComment)) {
+					program.getListing().setComment(entry, CommentType.PLATE, restoredComment);
 				}
-				eta.increment(monitor);
+				restored++;
 			}
-			commit = true;
-			return new UndoApplyResult(restored, skippedChanged, failed);
+			catch (DuplicateNameException | InvalidInputException e) {
+				failed++;
+			}
+			eta.increment(monitor);
 		}
-		finally {
-			program.endTransaction(transaction, commit);
+		monitor.checkCancelled();
+		return new UndoApplyResult(restored, skippedChanged, failed);
+	}
+
+	private static String commentWithoutProvenance(SourceMatchUndo undo, String current) {
+		String applied = undo.appliedPlateComment();
+		String original = undo.oldPlateComment();
+		if (Objects.equals(applied, current)) {
+			return original;
 		}
+		if (applied == null || current == null) {
+			return current;
+		}
+		String suffix = original == null || original.isBlank() ? "" : "\n\n" + original;
+		if (!applied.endsWith(suffix)) {
+			return current;
+		}
+		String provenance = applied.substring(0, applied.length() - suffix.length());
+		if (current.startsWith(provenance + "\n\n")) {
+			return current.substring(provenance.length() + 2);
+		}
+		if (current.startsWith(provenance + "\n")) {
+			return current.substring(provenance.length() + 1);
+		}
+		return current;
 	}
 
 	public void writeUndoLog(List<SourceMatchUndo> undoRecords, Path path) throws IOException {
@@ -275,11 +349,56 @@ public final class StoredMatchNameService {
 		return renames;
 	}
 
+	record MarginMatch(BsimLikeSimilarityNote winner, BsimLikeSimilarityNote runnerUp) {}
+
+	static MarginMatch marginMatch(List<BsimLikeSimilarityNote> notes, double minimumMargin,
+			int minimumSourceTokens, String sourceTextFilter) {
+		BsimLikeSimilarityNote winner = null;
+		for (BsimLikeSimilarityNote note : notes) {
+			if (!note.function().canProvideName()) {
+				continue;
+			}
+			if (winner == null) {
+				winner = note;
+				continue;
+			}
+			if (winner.function().sameStoredFunctionIdentity(note.function())) {
+				continue;
+			}
+			double gap = winner.similarity() - note.similarity();
+			if (!Double.isFinite(gap) || gap <= 0 || gap < minimumMargin ||
+				FunctionCodeMetrics.tokenCount(winner.function()) < minimumSourceTokens ||
+				!storedMatchTextMatches(winner.function(), sourceTextFilter)) {
+				return null;
+			}
+			return new MarginMatch(winner, note);
+		}
+		return null;
+	}
+
 	private SourceMatchRename bestRenameForFunction(Program program, Function function,
 			BsimLikeSimilarityResult result, StoredFunctionSearchScope currentProgramScope,
 			StoredFunctionTopMatchResolver resolver,
 			Map<String, StoredFunctionPreview> reverseCache, Set<String> plannedNames,
 			SourceMatchNameOptions options) throws IOException {
+		if (options.minMargin() != null) {
+			MarginMatch match = marginMatch(result.notes(), options.minMargin(),
+				options.minSourceTokens(), options.sourceTextFilter());
+			if (match == null) {
+				return null;
+			}
+			BsimLikeSimilarityNote winner = match.winner();
+			BsimLikeFunction source = winner.function();
+			StoredFunctionReciprocity.Status mutualStatus = mutualStatusForBatchRename(result.base(),
+				source, currentProgramScope, resolver, reverseCache);
+			if (!options.mutualFilter().matches(mutualStatus)) {
+				return null;
+			}
+			String newName = SourceMatchNameUtilities.uniqueNameForFunction(program, function,
+				source.functionName(), plannedNames);
+			return new SourceMatchRename(function, result.base(), source, winner.similarity(),
+				mutualStatus, newName, match.runnerUp());
+		}
 		for (BsimLikeSimilarityNote note : result.notes()) {
 			if (note.similarity() < options.minSimilarity()) {
 				break;

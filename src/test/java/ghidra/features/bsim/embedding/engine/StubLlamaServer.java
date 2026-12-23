@@ -224,6 +224,10 @@ public final class StubLlamaServer {
 						if (probeCount > 0 && input.contains("probe_")) {
 							count = probeCount;
 							Files.writeString(dir.resolve("stub-fingerprint"), "probe\n", CREATE, APPEND);
+							Path delay = dir.resolve("stub-fingerprint-delay");
+							if (Files.exists(delay)) {
+								delayResponse(Integer.parseInt(Files.readString(delay)));
+							}
 						}
 						else if (Files.exists(dir.resolve("stub-batch-eof"))) {
 							boolean batch = input.contains("\"input\":[\"");

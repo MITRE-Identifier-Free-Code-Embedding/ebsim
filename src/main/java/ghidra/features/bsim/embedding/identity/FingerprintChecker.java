@@ -2,11 +2,13 @@ package ghidra.features.bsim.embedding.identity;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 
 import ghidra.features.bsim.embedding.identity.FingerprintManifest.FingerprintUnavailableException;
 import ghidra.features.bsim.embedding.identity.FingerprintResult.Verdict;
@@ -74,9 +76,11 @@ public final class FingerprintChecker {
 	private record Entry(long started, CachedProbe probe, FingerprintResult last) {
 	}
 
-	/** Guards {@link #ENTRIES}, {@link #clock} and {@link #epoch}; never held during I/O. */
+	/** Guards the cache and first-probe tracking. Never held during I/O. */
 	private static final Object LOCK = new Object();
 	private static final Map<CacheKey, Entry> ENTRIES = new HashMap<>();
+	// The per-launch API key identifies the generation. Forgetting vectors does not make it new.
+	private static final Set<CacheKey> BUILTIN_PROBES_STARTED = new HashSet<>();
 	/** Ticks once for every check started, every {@link #forget} and every clear. */
 	private static long clock;
 	/** The tick of the latest {@link #forget} or clear. */
@@ -90,7 +94,8 @@ public final class FingerprintChecker {
 	 * {@link #checkCached}. It waits at most for the probe (about 60.5 s at the defaults, see
 	 * {@link ModelServerEmbeddingProvider#embedProbeVectors}) and then the context (at most about
 	 * 20 s, see {@link ModelServerEmbeddingProvider#askContext}): about 80.5 s when both hang,
-	 * plus connecting, limited to 10 s per request.
+	 * plus connecting, limited to 10 s per request. A timeout on the first probe for a built-in
+	 * launcher can trigger one longer retry instead.
 	 *
 	 * @param provider the configured server, model and key
 	 * @param manifest the shipped fingerprint; null gives {@link Verdict#CHECK_FAILED} and
@@ -108,10 +113,15 @@ public final class FingerprintChecker {
 			return failed(FingerprintUnavailableException.MISSING);
 		}
 		CacheKey key = CacheKey.of(provider);
-		long started = tick();
+		long started;
+		boolean firstBuiltinProbe;
+		synchronized (LOCK) {
+			started = ++clock;
+			firstBuiltinProbe = provider.isBuiltin() && BUILTIN_PROBES_STARTED.add(key);
+		}
 		CachedProbe probe;
 		try {
-			float[][] vectors = provider.embedProbeVectors(manifest.probes());
+			float[][] vectors = provider.embedProbeVectors(manifest.probes(), firstBuiltinProbe);
 			probe = new CachedProbe(vectors, provider.askContext());
 		}
 		catch (InterruptedException e) {
@@ -121,7 +131,10 @@ public final class FingerprintChecker {
 			return failed(couldNotCheck("the check was interrupted."));
 		}
 		catch (IOException | RuntimeException e) {
-			return keepFailure(key, started, failed(couldNotCheck(reason(provider, e))));
+			String detail = provider.isBuiltin() && ModelServerEmbeddingProvider.isResponseTimeout(e)
+				? "The built-in engine was too slow to answer the model fingerprint check. Try again."
+				: couldNotCheck(reason(provider, e));
+			return keepFailure(key, started, failed(detail));
 		}
 		FingerprintResult result = verdict(probe, manifest, databaseCustomVectors);
 		// A reconnect verifies and caches the replacement under its own key.
@@ -277,13 +290,7 @@ public final class FingerprintChecker {
 		synchronized (LOCK) {
 			epoch = ++clock;
 			ENTRIES.clear();
-		}
-	}
-
-	/** The next tick of the clock, for a check starting now. */
-	private static long tick() {
-		synchronized (LOCK) {
-			return ++clock;
+			BUILTIN_PROBES_STARTED.clear();
 		}
 	}
 

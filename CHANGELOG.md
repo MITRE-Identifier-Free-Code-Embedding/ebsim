@@ -7,6 +7,23 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-23
+
+- fix(ci): keep release probe credentials out of logs
+- fix(ci): validate the release dry-run response
+- ci(release): run the read-only check on feature branches
+- ci(release): install MITRE certificates for release jobs
+
+## [1.5.0] - 2026-12-22
+
+- docs: record stored match rename timing limitations
+- fix: reserve interactive rename transactions without blocking Swing
+- fix: keep the stored match write responsive during review
+- fix: make reviewed renames atomic and margins exact
+- fix: restore rename review cancellation and options readability
+- fix: require review for bulk stored-match renames
+- fix(engine): distinguish fingerprint timeouts from model mismatches
+
 ## [1.4.0] - 2026-12-17
 
 EBSim v1.4.0 is approved for public release under PRS 26-2769. Extension builds for Ghidra

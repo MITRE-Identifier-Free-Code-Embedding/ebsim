@@ -20,7 +20,15 @@ public record SourceMatchNameOptions(
 	String sourceTextFilter,
 	MutualTopFilter mutualFilter,
 	SourceMatchSourceMode sourceMode,
-	boolean overwriteExistingNames) {
+	boolean overwriteExistingNames,
+	Double minMargin) {
+
+	public SourceMatchNameOptions(int minBinaryTokens, int minSourceTokens, double minSimilarity,
+			String sourceTextFilter, MutualTopFilter mutualFilter, SourceMatchSourceMode sourceMode,
+			boolean overwriteExistingNames) {
+		this(minBinaryTokens, minSourceTokens, minSimilarity, sourceTextFilter, mutualFilter,
+			sourceMode, overwriteExistingNames, null);
+	}
 
 	public SourceMatchNameOptions {
 		if (minBinaryTokens < 0) {
@@ -31,6 +39,9 @@ public record SourceMatchNameOptions(
 		}
 		if (minSimilarity < 0.0 || minSimilarity > 1.0) {
 			throw new IllegalArgumentException("minSimilarity must be between 0 and 1");
+		}
+		if (minMargin != null && (!Double.isFinite(minMargin) || minMargin < 0 || minMargin > 1)) {
+			throw new IllegalArgumentException("Minimum margin must be between 0 and 1");
 		}
 		sourceTextFilter = sourceTextFilter == null ? "" : sourceTextFilter.trim();
 		mutualFilter = mutualFilter == null ? MutualTopFilter.ALL : mutualFilter;

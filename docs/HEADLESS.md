@@ -505,6 +505,7 @@ Rename filters:
 --min-binary-tokens N
 --min-match-tokens N
 --min-similarity FLOAT
+--min-margin FLOAT
 --match-filter TEXT
 --source-mode all|source|other-binary
 --mutual-top all|yes|no
@@ -512,6 +513,14 @@ Rename filters:
 ```
 
 By default, existing analyst-defined names are preserved.
+
+Use `--min-margin` with `suggest-names` or `apply-names` to require a lead over the next
+distinct name source in the selected scope. The value must be between 0 and 1. A missing
+runner-up or a tie produces no suggestion. The minimum match size, text and mutual-top filters
+apply to the winner after the comparison. The JSONL candidate records include
+`runnerUpStableId`, `runnerUpSimilarity` and `margin`. Pass at most one of `--min-margin` and
+`--min-similarity`. When both options are omitted, these commands use a minimum similarity of
+0.70.
 
 ## Apply Names
 

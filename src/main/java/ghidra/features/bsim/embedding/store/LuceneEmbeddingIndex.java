@@ -28,6 +28,9 @@ import org.apache.lucene.index.*;
 import org.apache.lucene.search.*;
 import org.apache.lucene.store.*;
 
+import ghidra.util.exception.CancelledException;
+import ghidra.util.task.TaskMonitor;
+
 public final class LuceneEmbeddingIndex implements AutoCloseable {
 
 	private static final String INDEX_DIRECTORY = "lucene-hnsw-index";
@@ -206,6 +209,89 @@ public final class LuceneEmbeddingIndex implements AutoCloseable {
 				return hits;
 			}
 			k = Math.min(docCount, Math.max(k + 1, k * 4));
+		}
+	}
+
+	/** Exhaustively scores the normalized index vectors using the regular search score scale. */
+	List<List<VectorSearchHit>> exactNameMatches(List<BsimLikeFunction> functions,
+			List<EmbeddingVector> vectors, StoredFunctionSearchSpec spec, TaskMonitor monitor)
+			throws IOException, CancelledException {
+		List<ExactNameQuery> queries = new ArrayList<>(functions.size());
+		for (int i = 0; i < functions.size(); i++) {
+			if (vectors.get(i).dimension() != dimension) {
+				throw new IllegalArgumentException("query vector dimension differs from index dimension");
+			}
+			queries.add(new ExactNameQuery(functions.get(i), vectors.get(i), spec.scope()));
+		}
+		monitor.initialize(reader.numDocs());
+		monitor.setMessage("Scoring stored name sources");
+		for (LeafReaderContext context : reader.leaves()) {
+			LeafReader leaf = context.reader();
+			FloatVectorValues values = leaf.getFloatVectorValues(FIELD_VECTOR);
+			if (values == null) {
+				continue;
+			}
+			var live = leaf.getLiveDocs();
+			var documents = leaf.storedFields();
+			var rows = values.iterator();
+			for (int doc = rows.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = rows.nextDoc()) {
+				monitor.checkCancelled();
+				if (live != null && !live.get(doc)) {
+					continue;
+				}
+				BsimLikeFunction function = functionFromDocument(documents.document(doc));
+				if (function.canProvideName() && spec.matches(function)) {
+					float[] vector = values.vectorValue(rows.index());
+					for (ExactNameQuery query : queries) {
+						query.consider(function, vector);
+					}
+				}
+				monitor.incrementProgress(1);
+			}
+		}
+		return queries.stream().map(ExactNameQuery::hits).toList();
+	}
+
+	private static final class ExactNameQuery {
+		private final String excludedStableId;
+		private final Predicate<BsimLikeFunction> excludeSelf;
+		private final float[] query;
+		private VectorSearchHit winner;
+		private VectorSearchHit runnerUp;
+
+		ExactNameQuery(BsimLikeFunction function, EmbeddingVector vector,
+				StoredFunctionSearchScope scope) {
+			excludedStableId = function.stableId();
+			excludeSelf = StoredFunctionSearchFilters.excludeSameFunctionIdentity(function, scope);
+			query = vector.normalized().copyValues();
+		}
+
+		void consider(BsimLikeFunction source, float[] vector) {
+			if (excludedStableId.equals(source.stableId()) ||
+				(excludeSelf != null && !excludeSelf.test(source))) {
+				return;
+			}
+			double score = clampScore(VectorSimilarityFunction.DOT_PRODUCT.compare(query, vector));
+			if (winner == null) {
+				winner = new VectorSearchHit(source, score);
+			}
+			else if (winner.function().sameStoredFunctionIdentity(source)) {
+				if (score > winner.similarity()) {
+					winner = new VectorSearchHit(source, score);
+				}
+			}
+			else if (score > winner.similarity()) {
+				runnerUp = winner;
+				winner = new VectorSearchHit(source, score);
+			}
+			else if (runnerUp == null || score > runnerUp.similarity()) {
+				runnerUp = new VectorSearchHit(source, score);
+			}
+		}
+
+		List<VectorSearchHit> hits() {
+			return runnerUp != null ? List.of(winner, runnerUp)
+				: winner != null ? List.of(winner) : List.of();
 		}
 	}
 
